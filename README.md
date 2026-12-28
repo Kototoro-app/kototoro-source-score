@@ -84,5 +84,6 @@ target/release/bench write --rate 20 --secs 600   # M1 写入验收：12,000 批
 ```
 
 `bench` 只写自己新建的 `/tmp/kss-bench-*`，结束即删除。任何丢批、完整性失败或指标超标都会以非零状态退出。
-`--cgroup` 用 `systemd-run --user` 把服务放进 48M/96M、无 Swap 的 cgroup。结果见 [docs/m1-benchmark.md](docs/m1-benchmark.md)。
+`--cgroup` 用 `systemd-run --user` 把服务放进 48M/96M、无 Swap 的 cgroup；生产 unit 已按 Oracle 大阪实测把
+`MemoryHigh` 调至 64M（`MemoryMax=96M` 不变）。结果见 [docs/m1-benchmark.md](docs/m1-benchmark.md)。
 部署示例在 `deploy/`；目标机内存小，请在别处编译后上传二进制。

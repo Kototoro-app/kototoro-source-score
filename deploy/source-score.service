@@ -12,7 +12,10 @@ Restart=on-failure
 RestartSec=5
 # 服务自身的优雅退出上限为 10 秒，正在跑的重算、备份会被中止
 TimeoutStopSec=15
-MemoryHigh=48M
+# 真实 2 vCPU / 952 MiB 无 Swap Oracle 节点上，48M 会与 SQLite 文件页缓存叠加
+# （anon 37.1 MiB + file 7.8 MiB = 49.8 MiB）触发 memory.high 节流；
+# 调至 64M 可消除节流，同时保留 96M 硬上限。
+MemoryHigh=64M
 MemoryMax=96M
 # 内存里有当日限流盐、IP 哈希与请求正文，禁止崩溃转储落盘。
 # 若 kernel.core_pattern 以 | 开头（systemd-coredump、apport），内核仍会调用该程序，由它遵守此上限；

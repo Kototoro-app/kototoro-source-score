@@ -16,6 +16,8 @@
    真实错误日志、413/502/504 路径的客户端 IP 扫描、64 KiB 边界，以及宿主机 core dump 行为，步骤见该文件末尾和 `source-score.service`。
 2. **VPS 回环实测。** 目标机的 304 p99、重算期间的延迟比例、20 批/秒写入，以及 48M/96M cgroup 下的表现。
 
+以上两项已于 2026-12-28 在 Oracle 大阪节点完成零侵扰预验证，见下文「Oracle 大阪节点零侵扰预验证实测（2026-12-28）」。
+
 ## 结果
 
 | 验收项 | 标准 | 实测 | 结论 |
@@ -65,6 +67,35 @@
   脚本原先按任务开始计时，全都杀早了。改为等临时文件出现后再杀，重跑 6 轮全部通过，其中 3 轮杀在导出中途。
 - **大日子会延后。** `--rate 80` 使当日超过 100,000 行且写入不停，9 次重算中有 8 次未能更新该日，继续使用上次的完整聚合。
   这是有意的取舍，见 README「聚合的一致性」。600 秒验收的负载后半段同样会进入这个区间。
+
+## Oracle 大阪节点零侵扰预验证实测（2026-12-28）
+
+在 Oracle 大阪节点上完成预验证。
+
+- **环境：** Ubuntu 24.04.5 x86_64（AMD EPYC 7742，2 vCPU）、GLIBC 2.39、952 MiB RAM（可用 687 MiB，Swap=0）、
+  `/tmp` 与 `/var/lib` 均为 `ext4` 实体盘、Caddy v2.11.9（`/opt/deepseek-gateway/caddy`）、
+  `apport.service` 运行中（`fs.suid_dumpable=2`）。
+
+### Caddy 隐私与边界
+
+- `Caddyfile.example` 与 B1 共享配置均通过 `caddy validate` / `adapt`。
+- 回环实测：`64000`、`64001`、`65535`、`65536` 字节（含分块）请求到达 Rust；`65537` 字节（含分块）返回 JSON 413。
+- 200/304、`/healthz` 404、断连、502、504 全部通过；日志中测试客户端 IP `127.0.0.42` 命中数为 0。
+
+### `LimitCORE=0` 对抗 `apport`
+
+`DynamicUser=yes` + `LimitCORE=0` 下 `/proc/<pid>/limits` 确认 `0 bytes`；实发 `SIGSEGV` 终止后
+`/var/crash` 为 0 文件，`journalctl` 无 `apport`/`coredump` 产物。
+
+### 性能实测
+
+| 场景 | 实测 |
+|---|---|
+| `bench read`（1,200 源 / 32 万原始行 / 93 万日聚合） | 基线 304 p99 **0.456 ms**；重算期 304 p99 **0.646 ms**（1.42×）；200 br p99 0.711 ms；重算 p50 4.90 s；**VmHWM 38.7 MiB** |
+| `bench capacity`（10,000 源上限 / 160 万日聚合） | 800/800 批零丢失；`integrity_check ok`；备份 49.6 MiB `raw rows=0`；恢复后连续两次重算 1,606,493 行零变化；**VmHWM 44.6 MiB**；同机 2 vCPU 重压下 304 p50 0.160 ms / p99 40.1 ms |
+| `bench write --rate 20 --secs 60 --cgroup`（48M/96M 无 Swap） | 1,200/1,200 批接受、零丢失、无 OOM；在途峰值 58；写入 p99 2.45 s / max 2.90 s；**VmHWM 43.4 MiB**；cgroup peak 49.8 MiB（anon 37.1 + file 7.8 + kernel 0.4），因触及 48M 产生 550 次 `high` 节流（同机 304 p50 0.164 ms / p99 40.9 ms） |
+
+据此将 `deploy/source-score.service` 的 `MemoryHigh` 由 `48M` 调至 `64M`，`MemoryMax=96M` 与 `LimitCORE=0` 不变。
 
 ## 余量与限制
 
