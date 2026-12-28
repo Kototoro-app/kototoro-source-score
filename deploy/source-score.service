@@ -10,10 +10,14 @@ StateDirectoryMode=0700
 UMask=0077
 Restart=on-failure
 RestartSec=5
-# 服务自身的优雅退出上限为 10 秒
+# 服务自身的优雅退出上限为 10 秒，正在跑的重算、备份会被中止
 TimeoutStopSec=15
 MemoryHigh=48M
 MemoryMax=96M
+# 内存里有当日限流盐、IP 哈希与请求正文，禁止崩溃转储落盘。
+# 若 kernel.core_pattern 以 | 开头（systemd-coredump、apport），内核仍会调用该程序，由它遵守此上限；
+# 上线时用 `kill -SEGV` 验证 `coredumpctl` 与 /var/crash 里没有转储内容
+LimitCORE=0
 CPUWeight=50
 NoNewPrivileges=yes
 ProtectSystem=strict

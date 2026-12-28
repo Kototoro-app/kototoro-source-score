@@ -1,41 +1,122 @@
 # 部署前先跑 `caddy validate`；此文件未在本机校验（没有 Caddy）。
-score.example.com {
-	# 不写 log 指令：Caddy 默认不输出访问日志。上线时另查错误日志是否带客户端地址。
-	# 不加 encode：服务已给出预压缩内容。
-	@api path /v1/sources/scores /v1/sources/probes /v1/meta
-	handle @api {
-		request_body {
-			max_size 64KB
-		}
-		reverse_proxy 127.0.0.1:8787 {
-			# 覆盖而不是追加，客户端伪造的值不会透传。
-			# 前面若还有 CDN，要改用 trusted_proxies 与 {client_ip}。
-			header_up X-Forwarded-For {remote_host}
-			header_up -Cookie
-			transport http {
-				dial_timeout 2s
-				# 重算期间写入会排队（本机实测最长约 4.4 秒），设计稿的 5s 太紧
-				response_header_timeout 15s
-			}
-		}
+#
+# 隐私要点（依据 Caddy 2.10 源码）：
+# - 站点里写 `log { output discard }` 只丢弃访问日志（http.log.access.*），管不到错误日志。
+#   反代 502/504、读正文失败等走 http.log.error，默认进 stderr（即 journal），内容含客户端 IP 与请求头。
+# - handle_errors 处理成功的错误会降到 DEBUG 级，但不能只靠它：处理器自身出错仍是 ERROR 级，且随时可能有人打开 debug。
+# - reverse_proxy 自己的日志（http.handlers.reverse_proxy）也带请求对象，且不区分站点。
+# 因此要在全局默认日志里排除这些来源。二选一：
+#   写法 A：独立子域名，Caddy 只服务本站点（推荐）
+#   写法 B：与其他站点共用同一个 Caddy
+
+# ---------- 写法 A：独立子域名，独占 Caddy ----------
+{
+	# 默认日志只保留证书与管理接口，凡与请求有关的一律不输出
+	log default {
+		include tls.obtain tls.renew tls.issuance admin
 	}
-	# /healthz 不对外
-	handle {
-		respond 404
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 15s
+			idle 2m
+		}
+		max_header_size 16KB
 	}
 }
 
-# 只能用路径前缀时，把下面的 handle_path 放进原有站点。
-# 该站点若开了访问日志，必须为此路径关闭，否则 IP 会落盘。
+(source_score_errors) {
+	handle_errors {
+		header Content-Type application/json
+		header Cache-Control no-store
+		# 正文都是固定文本，不要在这里引用 {remote_host}、{http.request.*} 或 {err.message}
+		@too_large expression `{err.status_code} == 413`
+		handle @too_large {
+			respond `{"error":"body_too_large"}` 413
+		}
+		@upstream expression `{err.status_code} in [502, 503, 504]`
+		handle @upstream {
+			header Retry-After 300
+			respond `{"error":"busy","retry_after":300}` {err.status_code}
+		}
+		handle {
+			respond `{"error":"not_found"}` {err.status_code}
+		}
+	}
+}
+
+(source_score_proxy) {
+	# 不加 encode：服务已给出预压缩内容。
+	request_body {
+		# 精确字节数，与服务端 64 * 1024 一致。不要写 64KB，那是 64,000 字节
+		max_size 65536
+	}
+	reverse_proxy 127.0.0.1:8787 {
+		# 覆盖而不是追加，客户端伪造的值不会透传。
+		# 前面若还有 CDN，要改用 trusted_proxies 与 {client_ip}。
+		header_up X-Forwarded-For {remote_host}
+		header_up -Cookie
+		transport http {
+			dial_timeout 2s
+			# 服务端等写线程最多 12 秒就会自己返回 503，此值须更大
+			response_header_timeout 15s
+			# 低于服务端 256 条连接的上限
+			max_conns_per_host 240
+		}
+	}
+}
+
+score.example.com {
+	@api path /v1/sources/scores /v1/sources/probes /v1/meta
+	handle @api {
+		import source_score_proxy
+	}
+	# /healthz 不对外
+	handle {
+		respond `{"error":"not_found"}` 404
+	}
+	import source_score_errors
+}
+
+# ---------- 写法 B：与其他站点共用 Caddy ----------
+# 代价：reverse_proxy 与 http.stdlib 的日志不分站点，排除后其他站点也看不到这两类；
+# 其他站点的访问日志与 http.log.error 不受影响。
+#
+# {
+# 	log default {
+# 		exclude http.log.access.source_score http.log.error.source_score http.handlers.reverse_proxy http.stdlib
+# 	}
+# 	# servers { ... } 同写法 A，注意它对所有站点生效
+# }
+#
+# B1. 独立子域名。日志名 source_score 必须写，错误日志才会归到 http.log.error.source_score：
+#
+# score.example.com {
+# 	log source_score {
+# 		output discard
+# 	}
+# 	# 其余与写法 A 的站点块相同（含两个 import）
+# }
+#
+# B2. 只能用路径前缀时，放进原有站点。该站点须已启用 log，log_name 才会生效
+# （没有任何 log 指令时，错误日志一律进默认的 http.log.error，此时请改用 B1）：
 #
 # example.com {
-# 	handle_path /source-score/* {
-# 		request_body {
-# 			max_size 64KB
-# 		}
-# 		reverse_proxy 127.0.0.1:8787 {
-# 			header_up X-Forwarded-For {remote_host}
-# 			header_up -Cookie
-# 		}
+# 	log {
+# 		output file /var/log/caddy/example.log
 # 	}
+# 	@score path /source-score/v1/sources/scores /source-score/v1/sources/probes /source-score/v1/meta
+# 	# route 保证先改日志名、再读正文与反代；此后本请求的访问与错误日志都归 source_score，被上面排除
+# 	route @score {
+# 		log_name source_score
+# 		uri strip_prefix /source-score
+# 		import source_score_proxy
+# 	}
+# 	import source_score_errors # 整个站点共用；若已有 handle_errors，把其中的规则合并进去
 # }
+
+# ---------- 上线前在目标机上必验（本机没有 Caddy，尚未做） ----------
+# 1. `caddy validate`，并用 `caddy adapt` 确认默认日志的 include / exclude 如上。
+# 2. 分别触发：正常响应、413（含不带 Content-Length 的分块上传）、停掉后端的 502、超时 504、上传中途断开。
+#    再用测试客户端的 IP 搜索 journal（`journalctl -u caddy`）与 Caddy 的全部日志文件，应无命中。
+# 3. 正文 64000、64001、65535、65536 字节应到达服务，65537 字节应得到 JSON 格式的 413。
