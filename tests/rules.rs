@@ -455,21 +455,30 @@ fn accept_encoding_follows_q_values() {
         }
         negotiate(&h)
     };
-    assert_eq!(pick(&[]), Identity);
+    assert_eq!(pick(&[]), Some(Identity));
     for (v, want) in [
         ("", Identity), ("gzip, br", Br), ("br;q=0.5, gzip", Gzip), ("br;q=0.5, gzip;q=0.5", Br),
         ("br;q=0, gzip;q=0.001", Gzip), ("gzip;q=0", Identity), ("identity", Identity),
         ("identity, gzip;q=0.5", Identity), ("identity;q=0.5, gzip;q=0.5", Gzip), ("identity;q=0, gzip;q=0.1", Gzip),
-        ("*", Br), ("*;q=0.5, gzip", Gzip), ("br;q=0, *", Gzip), ("*;q=0", Identity), ("identity;q=0", Identity),
+        ("*", Br), ("*;q=0.5, gzip", Gzip), ("br;q=0, *", Gzip),
         ("GZIP; Q=1.0", Gzip), ("x-gzip", Gzip), ("deflate, zstd", Identity),
         // 非法 q 视为不接受
         ("br;q=abc, gzip", Gzip), ("br;q=2, gzip;q=0.1", Gzip), ("br;q=nan", Identity), ("br;q=-1", Identity),
         ("br;q=0.1234, gzip;q=0.1", Gzip), ("br;q=1.001, gzip;q=0.1", Gzip), ("br;q=, gzip", Gzip),
         ("br, br;q=0", Identity),
     ] {
-        assert_eq!(pick(&[v]), want, "{v}");
+        assert_eq!(pick(&[v]), Some(want), "{v}");
     }
-    assert_eq!(pick(&["br;q=0.2", "gzip;q=0.3"]), Gzip, "多个头合并");
+    assert_eq!(pick(&["br;q=0.2", "gzip;q=0.3"]), Some(Gzip), "多个头合并");
+    // 三种表示全被明确拒绝：406
+    for v in ["*;q=0", "identity;q=0", "br;q=0, gzip;q=0, identity;q=0", "br;q=0, *;q=0", "gzip, *;q=0, gzip;q=0.000",
+              "identity;q=0, deflate"] {
+        assert_eq!(pick(&[v]), None, "{v}");
+    }
+    assert_eq!(pick(&["identity;q=0", "gzip;q=0"]), None);
+    // `*;q=0` 不影响单独列出的编码
+    assert_eq!(pick(&["*;q=0, identity"]), Some(Identity));
+    assert_eq!(pick(&["*;q=0, gzip;q=0.1"]), Some(Gzip));
 }
 
 // ---------- 流式 JSON ----------

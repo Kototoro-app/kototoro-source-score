@@ -213,8 +213,8 @@ fn qvalue(s: &str) -> Option<u16> {
 /// 按 RFC 9110 §12.5.3 选择编码：取 q 最大者，同分时依次偏好 br、gzip、原文。
 /// - 没有列出的 br / gzip 视为不接受，除非有 `*`；没有列出的原文可接受，但排在最后。
 /// - q 非法的条目视为 q=0；同一编码重复出现时以最后一次为准。
-/// - 全部被拒（含 `identity;q=0`）时仍返回原文：规范允许忽略该头，而 406 对客户端没有用处。
-pub fn negotiate(headers: &HeaderMap) -> Coding {
+/// - 三种表示全部被拒（原文须由 `identity;q=0` 或 `*;q=0` 明确拒绝）时返回 None，调用方答 406。
+pub fn negotiate(headers: &HeaderMap) -> Option<Coding> {
     let (mut br, mut gzip, mut identity, mut any) = (None, None, None, None);
     for item in headers.get_all(ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')) {
         let mut parts = item.split(';').map(str::trim);
@@ -238,7 +238,9 @@ pub fn negotiate(headers: &HeaderMap) -> Coding {
             best = (coding, q);
         }
     }
-    best.0
+    // 只有明确给出 q=0 才算拒绝原文，没提到不算
+    let refused = best.1 == 0 && identity.or(any) == Some(0);
+    (!refused).then_some(best.0)
 }
 
 /// 弱比较：忽略 `W/`，支持列表与 `*`。
@@ -266,8 +268,13 @@ async fn scores(State(app): State<Arc<App>>, RawQuery(query): RawQuery, headers:
     if etag_matches(&headers, &snap.etag) {
         return (StatusCode::NOT_MODIFIED, out).into_response();
     }
+    let Some(coding) = negotiate(&headers) else {
+        let mut r = error(StatusCode::NOT_ACCEPTABLE, "not_acceptable", None);
+        r.headers_mut().insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        return r;
+    };
     out.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let body: Bytes = match negotiate(&headers) {
+    let body: Bytes = match coding {
         Coding::Br => {
             out.insert(CONTENT_ENCODING, HeaderValue::from_static("br"));
             snap.br.clone()

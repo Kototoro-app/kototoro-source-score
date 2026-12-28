@@ -22,7 +22,7 @@ const SHUTDOWN: Duration = Duration::from_secs(10);
 const PURGE_AT: i64 = 20 * 60;
 /// 定时器的最长睡眠，决定时钟跳变与清理补偿的反应速度
 const TICK: Duration = Duration::from_secs(5);
-/// WAL 截断失败后的重试间隔：从 5 秒起倍增，最长 5 分钟
+/// 清理（逻辑删除或 WAL 截断）失败后的重试间隔：从 5 秒起倍增，最长 5 分钟
 const RETRY_MIN: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 
@@ -115,16 +115,20 @@ async fn schedule(
             tx.send(Cmd::Purge).await?;
             tx.send(Cmd::Backup).await?;
         }
-        // 行已删但 WAL 没截断：退避重试，直到磁盘上确实没有残留
-        if !signals.purge_pending.load(Ordering::Relaxed) {
+        // 行没删掉，或已删但 WAL 没截断：退避重试，直到磁盘上确实没有残留
+        let logical = signals.purge_logical_pending.load(Ordering::Relaxed);
+        if !logical && !signals.purge_physical_pending.load(Ordering::Relaxed) {
             retry = None;
         } else {
             let (at, gap) = *retry.get_or_insert((Instant::now() + RETRY_MIN, RETRY_MIN));
             if Instant::now() >= at {
                 let gap = (gap * 2).min(RETRY_MAX);
                 retry = Some((Instant::now() + gap, gap));
-                eprintln!("ALERT purge: expired rows may remain in WAL, retrying truncation");
-                tx.send(Cmd::PurgePhysical).await?;
+                match logical {
+                    true => eprintln!("ALERT purge: expired rows not deleted, retrying full purge"),
+                    false => eprintln!("ALERT purge: expired rows may remain in WAL, retrying truncation"),
+                }
+                tx.send(Cmd::PurgeRetry).await?;
             }
         }
     }
@@ -160,6 +164,8 @@ async fn run() -> Result<(), BoxError> {
     let limiter = Limiter::new(now()).ok_or("random source unavailable")?;
     let app = Arc::new(App::new(tx.clone(), live.clone(), limiter, cfg.pow_bits));
     let signals = app.signals.clone();
+    // 上次没做完的清理从第一个 /healthz 起就可见，直到启动清理或其重试成功
+    db::restore_purge_state(&conn, now(), &signals)?;
     let worker = Worker {
         conn,
         live,

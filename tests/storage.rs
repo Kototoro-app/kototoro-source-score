@@ -366,25 +366,37 @@ fn restore_from_backup_keeps_history() {
         }
         db::purge(&mut c, at(day + 1)).unwrap();
     }
-    let live = db::recompute(&mut c, NOW, None).unwrap();
-    // 备份时恰有待重算的撤回：不得带进备份
+    db::recompute(&mut c, NOW, None).unwrap();
+    // 备份时恰有待聚合的撤回：备份会先补算，绝不冻结撤回前的旧值
     put(&mut c, &batch(TODAY - 5, 1, vec![])).unwrap();
+    let details = |c: &Connection, day: i64| -> (i64, i64) {
+        c.query_row("SELECT reporters, CAST(ok_w AS INTEGER) FROM source_probe_daily WHERE day = ? AND op = 2", [day],
+                    |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    };
+    assert_eq!(details(&c, TODAY - 5), (3, 15), "前提：主库的聚合还没扣除");
+    let saved = db::backup(&mut c, &d.0.join("backups"), NOW).unwrap();
+    let live = db::recompute(&mut c, NOW, None).unwrap();
     let want = daily(&c);
     assert_eq!(want.len(), 10 * 4);
-    let saved = db::backup(&mut c, &d.0.join("backups"), NOW).unwrap();
     drop(c);
+    let b = Connection::open(&saved).unwrap();
+    assert_eq!(details(&b, TODAY - 5), (2, 10), "备份里撤回已扣除");
+    assert_eq!(details(&b, TODAY - 6), (3, 15));
+    assert_eq!(daily(&b), want);
+    drop(b);
 
     let restored = d.0.join("restored.db");
     std::fs::copy(saved, &restored).unwrap();
     let mut c = db::open(&restored).unwrap();
     let (snap, broken) = db::load_snapshots(&c, NOW + 60).unwrap();
-    assert_eq!((broken, &snap.by_region[0].etag), (0, &live.by_region[0].etag));
+    assert_eq!((broken, snap.by_region[0].source_count), (0, 2));
     // 真实启动顺序：先清理，再重算
     db::purge(&mut c, NOW + 60).unwrap();
     for i in 1..=2 {
         let s = db::recompute(&mut c, NOW + i * 3_600, Some(&snap)).unwrap();
         assert_eq!(daily(&c), want, "第 {i} 次重算");
-        assert_eq!(s.by_region[0].etag, live.by_region[0].etag, "快照内容不变");
+        assert_eq!(details(&c, TODAY - 5), (2, 10), "被撤回的贡献没有随恢复回来");
+        assert_eq!(s.by_region[0].etag, live.by_region[0].etag, "快照与原库重算结果一致");
     }
 
     // 已冻结日期的补报：确认收到但不并入，也不留伪名；撤回同样是空操作
@@ -464,7 +476,164 @@ fn failed_rollups_are_caught_up() {
     assert_eq!(one(&c, "SELECT count(*) FROM dirty_day"), 0);
 }
 
-/// 数据多的日子按地区分步聚合：结果与一次算完相同；期间插入的写入不会被误清脏标记。
+/// P0-B：聚合一直失败时，备份剔除待聚合的日子，其余照常；绝不带出撤回前的旧值。
+#[test]
+fn backup_leaves_out_days_it_cannot_settle() {
+    let d = Dir::new("unsettled");
+    let mut c = db::open(&d.db()).unwrap();
+    for age in 1..=3 {
+        for who in 0..3 {
+            put(&mut c, &batch(TODAY - age, who, vec![row("A1", 2, 5, 0)])).unwrap();
+        }
+    }
+    db::recompute(&mut c, NOW, None).unwrap();
+    c.execute_batch("CREATE TRIGGER broken BEFORE INSERT ON source_probe_daily BEGIN SELECT RAISE(ABORT, 'broken'); END").unwrap();
+    put(&mut c, &batch(TODAY - 2, 1, vec![])).unwrap();
+    let saved = db::backup(&mut c, &d.0.join("backups"), NOW).unwrap();
+    assert_eq!(one(&c, "SELECT count(*) FROM dirty_day"), 1, "主库的登记不受影响");
+    assert_eq!(one(&c, "SELECT count(DISTINCT day) FROM source_probe_daily"), 3);
+    drop(c);
+    let mut c = db::open(&saved).unwrap();
+    db::purge(&mut c, NOW + 60).unwrap();
+    db::recompute(&mut c, NOW + 60, None).unwrap();
+    let days = "SELECT group_concat(day) FROM (SELECT DISTINCT day FROM source_probe_daily ORDER BY day)";
+    assert_eq!(text(&c, days).unwrap(), format!("{},{}", TODAY - 3, TODAY - 1));
+}
+
+/// 登记一台无数据的设备，把某日的行数估计抬高，迫使聚合分步。
+fn inflate(c: &Connection, day: i64, rows: i64) {
+    c.execute("INSERT INTO report_day VALUES (?, ?, ?, 1, zeroblob(32))", rusqlite::params![day, rid(u32::MAX), rows]).unwrap();
+}
+
+/// P1-A：分步聚合期间同一设备整批换到另一地区，既不重复计数也不漏算，来源不会因此误达门槛。
+#[test]
+fn region_move_during_sliced_rollup_is_atomic() {
+    for (from, to) in [(1, 9), (9, 1)] {
+        let d = Dir::new(&format!("move{from}{to}"));
+        let mut c = db::open(&d.db()).unwrap();
+        // 同一台设备两天各报一次：单日 1 台、累计 2 设备日，差一次重复计数就会误达门槛
+        for age in [1, 2] {
+            let mut b = batch(TODAY - age, 1, vec![row("SOLO", 2, 5, 0)]);
+            b.region = from;
+            put(&mut c, &b).unwrap();
+        }
+        inflate(&c, TODAY - 1, 1_000_000);
+        let mut moved = false;
+        let mut step = |c: &mut Connection| {
+            // 第一次让出时，昨天的地区 1 已算完、地区 9 还没算
+            if !moved && one(c, &format!("SELECT count(*) FROM dirty_day WHERE day = {}", TODAY - 2)) == 0
+                && one(c, "SELECT count(*) FROM temp.daily_stage") == i64::from(from == 1) * 2 {
+                let mut b = batch(TODAY - 1, 1, vec![row("SOLO", 2, 6, 0)]);
+                b.region = to;
+                put(c, &b).unwrap();
+                moved = true;
+            }
+            assert!(one(c, &format!("SELECT coalesce(sum(devices), 0) FROM source_probe_daily WHERE day = {}", TODAY - 1)) <= 1);
+        };
+        let mut ctl = db::Ctl { signals: Default::default(), step: &mut step };
+        let s = db::recompute_with(&mut c, NOW, None, &mut ctl).unwrap();
+        assert!(moved);
+        let got = format!("SELECT group_concat(region || ':' || devices || ':' || reporters) FROM source_probe_daily WHERE day = {} AND op = 0", TODAY - 1);
+        assert_eq!(text(&c, &got).unwrap(), format!("{to}:1:1"), "{from} -> {to}");
+        assert_eq!(one(&c, "SELECT qualified FROM source"), 0);
+        assert!(!published(&s).contains("SOLO"));
+        assert_eq!(one(&c, "SELECT count(*) FROM dirty_day"), 0, "重来一次后算完");
+    }
+}
+
+/// P1-A：写入一直插队时，大日子整天保持旧聚合与登记，不进备份；行数不多的日子最后不让出，保证算完。
+#[test]
+fn constantly_changing_day_is_never_half_published() {
+    for (rows, finishes) in [(1_000_000, false), (50_000, true)] {
+        let d = Dir::new(&format!("busy{rows}"));
+        let mut c = db::open(&d.db()).unwrap();
+        for age in [1, 2] {
+            let mut b = batch(TODAY - age, 1, vec![row("SOLO", 2, 5, 0)]);
+            b.region = 1;
+            put(&mut c, &b).unwrap();
+        }
+        db::recompute(&mut c, NOW, None).unwrap();
+        let before = daily(&c);
+        inflate(&c, TODAY - 1, rows);
+        let mut b = batch(TODAY - 1, 1, vec![row("SOLO", 2, 6, 0)]);
+        b.region = 9;
+        put(&mut c, &b).unwrap();
+        let mut n = 100;
+        let mut step = |c: &mut Connection| {
+            n += 1;
+            let mut b = batch(TODAY - 1, n, vec![row("OTHER", 2, 5, 0)]);
+            b.region = 1 + (n % 9) as u8;
+            put(c, &b).unwrap();
+        };
+        let mut ctl = db::Ctl { signals: Default::default(), step: &mut step };
+        db::recompute_with(&mut c, NOW, None, &mut ctl).unwrap();
+        assert_eq!(one(&c, "SELECT qualified FROM source WHERE name = 'SOLO'"), 0);
+        let solo = "SELECT group_concat(region || ':' || devices) FROM source_probe_daily JOIN source ON id = source_id
+                    WHERE name = 'SOLO' AND op = 0 AND day = 20814";
+        assert_eq!(text(&c, solo).unwrap(), if finishes { "9:1" } else { "1:1" });
+        assert_eq!(daily(&c) == before, !finishes);
+        assert_eq!(one(&c, "SELECT count(*) FROM dirty_day"), 1, "评分期间的写入，或没算完的变更，仍有登记");
+
+        let mut ctl = db::Ctl { signals: Default::default(), step: &mut step };
+        let saved = db::backup_with(&mut c, &d.0.join("backups"), NOW, &mut ctl).unwrap();
+        let b = Connection::open(saved).unwrap();
+        assert_eq!(one(&b, "SELECT count(DISTINCT day) FROM source_probe_daily"), if finishes { 2 } else { 1 });
+        drop(b);
+        // 安静下来后照常算完
+        db::rollup(&mut c, NOW).unwrap();
+        assert_eq!(text(&c, solo).unwrap(), "9:1");
+        assert_eq!(one(&c, "SELECT count(*) FROM dirty_day"), 0);
+    }
+}
+
+/// P1-B：刚达门槛、尚未评分标记的来源不会被冷门清理误删；仍有待聚合变更的也先留着。
+#[test]
+fn cold_purge_rechecks_the_gate() {
+    let d = Dir::new("coldgate");
+    let mut c = db::open(&d.db()).unwrap();
+    let first = TODAY - 20;
+    db::ingest(&mut c, &batch(first, 1, ["WARM", "COLD", "PENDING"].map(|s| row(s, 2, 5, 0)).to_vec()), first + 1, Budget::default()).unwrap();
+    db::purge(&mut c, at(first + 1)).unwrap();
+    db::recompute(&mut c, NOW - 3_600, None).unwrap();
+    // 上次评分之后才收到足够的健康设备
+    for who in 1..=3 {
+        put(&mut c, &batch(TODAY - 1, who, vec![row("WARM", 2, 5, 0)])).unwrap();
+    }
+    let mixed = batch(TODAY - 2, 5, vec![row("COLD", 2, 5, 0), row("WARM", 2, 5, 0)]);
+    assert_eq!(put(&mut c, &mixed).unwrap().accepted, 2);
+    assert_eq!(one(&c, "SELECT sum(qualified) FROM source"), 0, "前提：评分还没标记");
+    // PENDING 的新数据所在日期聚合不了
+    let day = TODAY - 3;
+    put(&mut c, &batch(day, 6, vec![row("PENDING", 2, 5, 0)])).unwrap();
+    c.execute_batch(&format!("CREATE TRIGGER broken BEFORE INSERT ON source_probe_daily WHEN NEW.day = {day}
+                              BEGIN SELECT RAISE(ABORT, 'broken'); END")).unwrap();
+    // 逐日顺序聚合，最早的失败会挡住后面的，因此先单独算完后两天
+    c.execute(&format!("UPDATE dirty_day SET day = day + 1000 WHERE day = {day}"), []).unwrap();
+    db::rollup(&mut c, NOW).unwrap();
+    c.execute(&format!("UPDATE dirty_day SET day = day - 1000 WHERE day = {day} + 1000"), []).unwrap();
+    db::purge(&mut c, NOW).unwrap();
+
+    let left = "SELECT group_concat(name || qualified) FROM (SELECT * FROM source ORDER BY name)";
+    assert_eq!(text(&c, left).unwrap(), "PENDING0,WARM1");
+    // 被删行的幂等记录同步更新，日期登记重算
+    let hanging = "SELECT count(*) FROM report_day r WHERE row_count <>
+                   (SELECT count(*) FROM probe_raw p WHERE p.day = r.day AND p.rid = r.rid)";
+    assert_eq!(one(&c, hanging), 0);
+    let again = put(&mut c, &mixed).unwrap();
+    assert_eq!((again.accepted, again.dropped.budget), (1, 1), "重试答复与库中实际行数一致");
+    assert_eq!(one(&c, &format!("SELECT count(*) FROM dirty_day WHERE day = {}", TODAY - 2)), 1);
+    assert!(!c.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+
+    c.execute_batch("DROP TRIGGER broken").unwrap();
+    let s = db::recompute(&mut c, NOW, None).unwrap();
+    assert!(published(&s).contains("WARM"));
+    // PENDING 的数据算完后仍不达标，这次才清掉
+    db::purge(&mut c, NOW).unwrap();
+    assert_eq!(text(&c, left).unwrap(), "WARM1");
+    assert_eq!(one(&c, hanging), 0);
+}
+
+/// 数据多的日子按地区分步聚合：结果与一次算完相同；期间插入的写入使该日重算，不会被漏掉。
 #[test]
 fn sliced_rollup_matches_and_keeps_concurrent_changes() {
     let d = Dir::new("sliced");
@@ -491,9 +660,8 @@ fn sliced_rollup_matches_and_keeps_concurrent_changes() {
     let mut ctl = db::Ctl { signals: Default::default(), step: &mut step };
     db::recompute_with(&mut c, NOW, None, &mut ctl).unwrap();
     assert!(steps >= 9, "{steps}");
-    assert_eq!(daily(&c), whole);
-    assert_eq!(one(&c, "SELECT count(*) FROM dirty_day"), 1, "插队的写入仍待聚合");
-    db::rollup(&mut c, NOW).unwrap();
+    let others = |v: Vec<String>| v.into_iter().filter(|l| !l.starts_with(&format!("{}|1|1|", TODAY - 1))).collect::<Vec<_>>();
+    assert_eq!(others(daily(&c)), others(whole), "除后来的设备所在的地区 1、A1 外都不变");
     assert_eq!(one(&c, "SELECT count(*) FROM dirty_day"), 0);
     let n = "SELECT reporters FROM source_probe_daily WHERE region = 1 AND op = 2";
     assert_eq!(one(&c, n), 8, "7 台加后来的 1 台");
@@ -679,4 +847,22 @@ fn migrates_version_1_databases() {
     assert_eq!(one(&c, "SELECT last_ok_at FROM job_state WHERE name = 'raw_complete_from'"), TODAY - 7);
     db::rollup(&mut c, NOW).unwrap();
     assert_eq!(one(&c, &format!("SELECT devices FROM source_probe_daily WHERE day = {} - 1 AND op = 0", TODAY)), 1);
+
+    // P1-C：升级前连续撤回多日，原始行全部清空，旧标记只记着最早一天
+    let wiped = "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 6)
+                   INSERT INTO source_probe_daily SELECT {T} - i, 3, 1, k.op, 3, 15, 0, 0, 0, 900
+                   FROM n, (SELECT 0 AS op UNION ALL SELECT 2) k;
+                 INSERT INTO report_day SELECT DISTINCT day, randomblob(16), 0, 1, x'00' FROM source_probe_daily WHERE region = 3;
+                 UPDATE job_state SET last_ok_at = {T} - 6 WHERE name = 'rollup_dirty_from';";
+    let wiped = wiped.replace("{T}", &TODAY.to_string());
+    let mut c = v1("withdrawn.db", &wiped);
+    assert_eq!(one(&c, "SELECT count(*) FROM probe_raw"), 0);
+    let marked = "SELECT group_concat(day - 20815) FROM (SELECT day FROM dirty_day WHERE withdrawn = 1 ORDER BY day)";
+    // 昨天有聚合却没有任何 report_day，是备份带来的冻结历史，不登记
+    assert_eq!(text(&c, marked).unwrap(), "-6,-5,-4,-3,-2");
+    assert_eq!(one(&c, "SELECT count(*) FROM source_probe_daily WHERE region = 3"), 10);
+    db::recompute(&mut c, NOW, None).unwrap();
+    assert_eq!(one(&c, "SELECT count(*) FROM source_probe_daily WHERE region = 3"), 0, "每一天的旧贡献都已扣除");
+    assert_eq!(one(&c, "SELECT count(*) FROM source_probe_daily"), 2, "冻结历史保留");
+    assert_eq!(one(&c, "SELECT count(*) FROM dirty_day"), 0);
 }

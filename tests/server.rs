@@ -145,7 +145,7 @@ fn read_api() {
     let etag = plain.header("etag").unwrap().to_owned();
     assert!(etag.starts_with("W/\"1-CN-") && etag.len() == 8 + 16 + 1, "{etag}");
     for (accept, want) in [("gzip, br", Some("br")), ("gzip", Some("gzip")), ("br;q=0, gzip;q=0.5", Some("gzip")),
-                           ("*", Some("br")), ("br;q=0,*;q=0", None), ("identity", None), ("BR", Some("br"))] {
+                           ("*", Some("br")), ("br;q=0,gzip;q=0", None), ("identity", None), ("BR", Some("br"))] {
         let r = s.get(path, &[("Accept-Encoding", accept)]);
         assert_eq!(r.header("content-encoding"), want, "{accept}");
         assert_eq!(r.header("etag"), Some(etag.as_str()));
@@ -157,6 +157,9 @@ fn read_api() {
         }
         assert_eq!(out, plain.body, "{accept}");
     }
+    let r = s.get(path, &[("Accept-Encoding", "br;q=0, gzip;q=0, identity;q=0")]);
+    assert_eq!(code(&r), (406, "not_acceptable".into()));
+    assert_eq!((r.header("vary"), r.header("cache-control"), r.header("etag")), (Some("Accept-Encoding"), Some("no-store"), None));
     let strong = etag.trim_start_matches("W/").to_owned();
     for inm in [etag.clone(), strong, "*".into(), format!("\"x\", {etag}")] {
         let r = s.get(path, &[("If-None-Match", &inm)]);
@@ -385,6 +388,50 @@ fn busy_wal_degrades_health_then_recovers() {
     assert!(log.contains("ALERT purge") && log.contains("job purge_physical: ok"), "{log}");
 }
 
+/// P0-A：逻辑删除失败时健康检查降级，重启后仍可见；故障解除后自动补做，过期行清空。
+#[test]
+fn failed_logical_purge_degrades_health_then_recovers() {
+    let d = Dir::new("logical");
+    let path = d.0.join("score.db");
+    let today = day_of(source_score::now());
+    let marker = *b"EXPIRED-RID-0002";
+    let mut side = source_score::db::open(&path).unwrap();
+    let row = source_score::model::Row {
+        source: "A1".into(), medium: 1, op: 2, adult: None, ok: 5, fail: 0, empty: 0, challenge: 0, p50: None, p90: None };
+    let batch = source_score::model::Batch { day: today - 8, rid: marker, region: 1, withdraw: false, submitted: 1,
+        rows: vec![row], dropped: Default::default(), body_hash: [1; 32] };
+    source_score::db::ingest(&mut side, &batch, today - 7, Default::default()).unwrap();
+    side.execute_batch("CREATE TRIGGER stuck BEFORE DELETE ON probe_raw BEGIN SELECT RAISE(ABORT, 'disk trouble'); END").unwrap();
+    let count = |c: &rusqlite::Connection, sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    const EXPIRED: &str = "SELECT (SELECT count(*) FROM probe_raw) + (SELECT count(*) FROM report_day)";
+
+    let s = start(&d.0, &["--recompute-delay-secs", "3600"]);
+    let health = |s: &Server| s.get("/healthz", &[]).text();
+    assert!(health(&s).contains("purge_logical_pending"), "启动时就能看到有过期行待清理");
+    wait_until("逻辑清理失败", 10, || s.logged("job purge: failed: disk trouble"));
+    assert!(health(&s).contains(r#""status":"degraded""#) && health(&s).contains("purge_logical_pending"));
+    assert_eq!(count(&side, EXPIRED), 2, "整个清理回滚");
+    assert_eq!(count(&side, "SELECT count(*) FROM job_state WHERE name = 'purge_logical' AND last_error LIKE '%disk trouble%'"), 1);
+    drop(s); // SIGKILL
+
+    let s = start(&d.0, &["--recompute-delay-secs", "3600"]);
+    assert!(health(&s).contains("purge_logical_pending"), "重启后恢复未完成状态");
+    wait_until("自动重试", 20, || s.logged("ALERT purge: expired rows not deleted, retrying full purge"));
+    wait_until("重试仍失败", 10, || s.live.lock().unwrap().matches("job purge: failed: disk trouble").count() >= 2);
+    assert!(health(&s).contains("purge_logical_pending"));
+
+    side.execute_batch("DROP TRIGGER stuck").unwrap();
+    wait_until("自动恢复", 60, || health(&s) == r#"{"status":"ok"}"#);
+    assert_eq!(count(&side, EXPIRED), 0, "过期行已清空");
+    assert_eq!(count(&side, "SELECT count(*) FROM job_state WHERE name LIKE 'purge%' AND last_error IS NOT NULL"), 0);
+    drop(side);
+    for f in ["score.db", "score.db-wal"] {
+        assert!(!std::fs::read(d.0.join(f)).unwrap().windows(16).any(|w| w == marker), "{f} 仍残留过期 rid");
+    }
+    let (code, log) = s.stop();
+    assert_eq!(code, Some(0), "{log}");
+}
+
 /// P0-3：旧版遗留的临时文件删不掉时必须告警，而不是静默忽略。
 #[test]
 fn undeletable_staging_raises_alert() {
@@ -471,6 +518,119 @@ fn sigterm_during_recompute_under_load() {
     }
     // 被中止的日期仍待重算
     assert!(c.query_row("SELECT count(*) FROM dirty_day", [], |r| r.get::<_, i64>(0)).unwrap() > 0);
+}
+
+/// 核对收到 202 的批次都已落盘。
+fn assert_stored(path: &Path, accepted: &[String]) {
+    let c = rusqlite::Connection::open(path).unwrap();
+    for r in accepted {
+        let n: i64 = c.query_row("SELECT count(*) FROM probe_raw WHERE rid = unhex(?)", [r], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "202 的批次必须在库");
+    }
+}
+
+/// P1-6：备份导出中途收到 SIGTERM：及时退出，不留临时文件或残缺备份；下次启动自动补做。
+#[test]
+fn sigterm_during_backup() {
+    let d = Dir::new("sigbackup");
+    let path = d.0.join("score.db");
+    let today = day_of(source_score::now());
+    let c = source_score::db::open(&path).unwrap();
+    // 60 天、约 48 万行日聚合，调试构建下要导出好几秒
+    c.execute_batch(&format!(
+        "BEGIN;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+           INSERT INTO source (id, name, medium, first_day, qualified) SELECT i, 'SRC_' || i, 1, {today} - 60, 1 FROM n;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60),
+                        g(r) AS (SELECT 1 UNION ALL SELECT r + 1 FROM g WHERE r < 8)
+           INSERT INTO source_probe_daily SELECT {today} - i, r, id, 0, 3, 0, 0, 0, 0, NULL, 3 FROM n, g, source;
+         COMMIT;"
+    )).unwrap();
+    drop(c);
+    let s = start(&d.0, &["--recompute-delay-secs", "1", "--recompute-interval-secs", "3600"]);
+    wait_until("备份开始", 60, || s.logged("job backup: start"));
+    let dir = d.0.join("backups");
+    let files = || -> Vec<String> {
+        let Ok(list) = std::fs::read_dir(&dir) else { return vec![] };
+        list.map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+    };
+    wait_until("临时文件出现", 10, || files().iter().any(|f| f == "clean.staging"));
+    // 备份期间写入照常被接受
+    let who = 7;
+    assert_eq!(s.post("198.51.100.1", &body(1, who, 5)).status, 202);
+    let t = std::time::Instant::now();
+    let (code, log) = s.stop();
+    assert_eq!(code, Some(0), "{log}");
+    assert!(t.elapsed().as_secs() < 8, "{:?}", t.elapsed());
+    assert!(log.contains("job backup: failed: interrupted"), "前提：SIGTERM 落在备份中间\n{log}");
+    assert!(log.contains("shutdown: complete"), "{log}");
+    assert_eq!(files(), Vec::<String>::new(), "不留临时文件，也不发布残缺备份");
+    assert_stored(&path, &[rid(who)]);
+
+    let s = start(&d.0, &["--recompute-delay-secs", "1", "--recompute-interval-secs", "3600"]);
+    wait_until("补做备份", 90, || s.logged("job backup: ok"));
+    assert_eq!(files(), [format!("score-{}.db", ago(0))]);
+    assert_eq!(s.stop().0, Some(0));
+}
+
+/// P1-6：写线程被堵、队列已满、还有只发了半截正文的慢连接时收到 SIGTERM：
+/// 慢连接拖不住退出，已接纳的写入全部落盘。
+#[test]
+fn sigterm_with_congested_queue_and_slow_clients() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    let d = Dir::new("congested");
+    let path = d.0.join("score.db");
+    let s = start(&d.0, &["--recompute-delay-secs", "3600"]);
+    let addr = s.addr;
+    wait_until("启动清理结束", 10, || s.logged("job purge: ok"));
+    // 外部连接占住写锁，写线程卡在第一批上（最多等 5 秒）
+    let lock = rusqlite::Connection::open(&path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    let send = move |who: u32| {
+        let raw = body(1, who, 5).to_string();
+        let nonce = client::solve(&ago(1), &rid(who), raw.as_bytes(), 4).to_string();
+        let ip = format!("10.8.{}.1", who % 250);
+        Client::connect(addr)?.send("POST", "/v1/sources/probes", &[("X-Forwarded-For", &ip), ("X-Kss-Pow", &nonce)], raw.as_bytes())
+    };
+    let writers: Vec<_> = (0..90u32).map(|who| {
+        let accepted = accepted.clone();
+        std::thread::spawn(move || match send(who) {
+            Ok(r) if r.status == 202 => { accepted.lock().unwrap().push(rid(who)); 202 }
+            Ok(r) => { assert_eq!(code(&r), (503, "busy".into())); 503 }
+            Err(_) => 0,
+        })
+    }).collect();
+    // 90 批里至多 65 批能进队列或写线程，其余立即 503
+    wait_until("队列打满", 4, || writers.iter().filter(|w| w.is_finished()).count() >= 90 - 65);
+    let slow: Vec<_> = (0..8).map(|k| {
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        write!(c, "POST /v1/sources/probes HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 10.7.{k}.1\r\nContent-Length: 1000\r\n\r\n{{\"v\":1").unwrap();
+        c
+    }).collect();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let unlock = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        lock.execute_batch("COMMIT").unwrap();
+    });
+    let t = std::time::Instant::now();
+    let (exit, log) = s.stop();
+    let took = t.elapsed();
+    unlock.join().unwrap();
+    let codes: Vec<u16> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+    drop(slow);
+    assert_eq!(exit, Some(0), "{log}");
+    assert!(took.as_secs() < 10, "{took:?}");
+    assert!(log.contains("some connections did not finish in time"), "前提：慢连接仍挂着\n{log}");
+    assert!(log.contains("shutdown: complete"), "{log}");
+    let accepted = accepted.lock().unwrap();
+    assert!(codes.contains(&503) && accepted.len() >= 60, "{codes:?}");
+    assert!(!codes.contains(&0), "已接纳的请求都得到答复：{codes:?}");
+    assert_stored(&path, &accepted);
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let n: i64 = c.query_row("SELECT count(*) FROM report_day", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, accepted.len() as i64, "没有得到 202 的批次一条也没写入");
 }
 
 /// 进程内服务：写线程由测试扮演，便于制造拥塞。

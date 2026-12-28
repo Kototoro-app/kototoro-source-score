@@ -80,8 +80,6 @@ struct Server {
     spawned: Instant,
     /// （任务名, 开始, 结束），由服务端日志的到达时刻得出
     jobs: Arc<Mutex<Vec<(String, Instant, Instant)>>>,
-    /// 已开始的任务名，按顺序
-    begun: Arc<Mutex<Vec<String>>>,
     /// 失败的任务日志
     failed: Arc<Mutex<Vec<String>>>,
     /// 各次任务的最长单步，即写线程连续被占用的时间
@@ -130,9 +128,9 @@ fn start(o: &Opts, dir: &Dir, extra: &[&str]) -> Res<Server> {
         }
     };
     let jobs = Arc::new(Mutex::new(Vec::new()));
-    let (sink, begun_names, failed) = (jobs.clone(), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+    let (sink, failed) = (jobs.clone(), Arc::new(Mutex::new(Vec::new())));
     let steps = Arc::new(Mutex::new(Vec::new()));
-    let (names, bad, log) = (begun_names.clone(), failed.clone(), steps.clone());
+    let (bad, log) = (failed.clone(), steps.clone());
     thread::spawn(move || {
         let mut begun = HashMap::new();
         for line in lines.map_while(Result::ok) {
@@ -143,7 +141,6 @@ fn start(o: &Opts, dir: &Dir, extra: &[&str]) -> Res<Server> {
             };
             if what == "start" {
                 begun.insert(name.to_owned(), t);
-                names.lock().unwrap().push(name.to_owned());
             } else if let Some(b) = begun.remove(name) {
                 if !what.starts_with("ok") {
                     println!("  [server] {line}");
@@ -155,7 +152,7 @@ fn start(o: &Opts, dir: &Dir, extra: &[&str]) -> Res<Server> {
             }
         }
     });
-    Ok(Server { child, addr, spawned, jobs, begun: begun_names, failed, steps })
+    Ok(Server { child, addr, spawned, jobs, failed, steps })
 }
 
 impl Server {
@@ -175,9 +172,6 @@ impl Server {
     }
     fn job_ms(&self, name: &str) -> Vec<f64> {
         self.jobs.lock().unwrap().iter().filter(|j| j.0 == name).map(|j| (j.2 - j.1).as_secs_f64() * 1e3).collect()
-    }
-    fn begun(&self, name: &str) -> usize {
-        self.begun.lock().unwrap().iter().filter(|n| *n == name).count()
     }
     fn print_steps(&self) {
         println!("longest uninterrupted steps: {}", self.steps.lock().unwrap().join("; "));
@@ -481,12 +475,28 @@ struct Sent {
     lag_ms: f64,
 }
 
-/// 开放到达：每批按计划时刻发出，不等前面的批次返回。在途数有上限，触顶单独计数。
-fn open_loop(addr: SocketAddr, ups: &[Upload], rate: u64) -> Res<(Vec<Sent>, usize, usize)> {
-    const MAX_CONCURRENT: usize = 200; // 低于服务端 256 条连接的上限，给读者留余量
+/// 发压端的边界。
+#[derive(Clone, Copy)]
+struct Limits {
+    concurrent: usize,
+    /// 单个请求的时限
+    request: Duration,
+    /// 最后一批的计划时刻之后，整个场景最多再等多久
+    drain: Duration,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        // 并发低于服务端 256 条连接的上限，给读者留余量
+        Limits { concurrent: 200, request: Duration::from_secs(20), drain: Duration::from_secs(30) }
+    }
+}
+
+/// 开放到达：每批按计划时刻发出，不等前面的批次返回。在途数触顶时该批直接记为失败，
+/// 绝不停下来等名额：在途请求只由本循环驱动，一等就谁也推进不了。每批必有一条记录。
+fn open_loop(addr: SocketAddr, ups: &[Upload], rate: u64, limits: Limits) -> Res<(Vec<Sent>, usize, usize)> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async {
-        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT));
+        let permits = Arc::new(tokio::sync::Semaphore::new(limits.concurrent));
         let pool: Rc<RefCell<Vec<TcpStream>>> = Default::default();
         let out: Rc<RefCell<Vec<Sent>>> = Default::default();
         let (mut capped, mut peak) = (0, 0);
@@ -495,9 +505,17 @@ fn open_loop(addr: SocketAddr, ups: &[Upload], rate: u64) -> Res<(Vec<Sent>, usi
         for (index, u) in ups.iter().enumerate() {
             let due = begin + Duration::from_micros(index as u64 * 1_000_000 / rate);
             tokio::time::sleep_until(due.into()).await;
-            capped += usize::from(permits.available_permits() == 0);
-            let permit = permits.clone().acquire_owned().await?;
-            peak = peak.max(MAX_CONCURRENT - permits.available_permits());
+            let next = ups.get(index + 1).map(|_| begin + Duration::from_micros((index as u64 + 1) * 1_000_000 / rate));
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                capped += 1;
+                let late = due.elapsed().as_secs_f64() * 1e3;
+                out.borrow_mut().push(Sent { index, outcome: Err("client cap".into()), ms: late, lag_ms: late });
+                if next.is_some() {
+                    drive(&mut pending, next).await;
+                }
+                continue;
+            };
+            peak = peak.max(limits.concurrent - permits.available_permits());
             let (pool, out) = (pool.clone(), out.clone());
             pending.push(Box::pin(async move {
                 let _permit = permit;
@@ -512,20 +530,27 @@ fn open_loop(addr: SocketAddr, ups: &[Upload], rate: u64) -> Res<(Vec<Sent>, usi
                     pool.borrow_mut().push(c);
                     std::io::Result::Ok(status)
                 };
-                let outcome = match tokio::time::timeout(Duration::from_secs(20), send).await {
+                let outcome = match tokio::time::timeout(limits.request, send).await {
                     Ok(r) => r.map_err(|e| e.kind().to_string()),
                     Err(_) => Err("timeout".into()),
                 };
                 out.borrow_mut().push(Sent { index, outcome, ms: due.elapsed().as_secs_f64() * 1e3, lag_ms });
             }));
             // 非 'static 借用不能 spawn，改为在主循环等待期间一并驱动
-            drive(&mut pending, ups.get(index + 1).map(|_| {
-                begin + Duration::from_micros((index as u64 + 1) * 1_000_000 / rate)
-            })).await;
+            if next.is_some() {
+                drive(&mut pending, next).await;
+            }
         }
-        drive(&mut pending, None).await;
+        // 整个场景的截止时刻；到点仍未完成的批次记为失败
+        let deadline = begin + Duration::from_micros(ups.len() as u64 * 1_000_000 / rate) + limits.drain;
+        let _ = tokio::time::timeout_at(deadline.into(), drive(&mut pending, None)).await;
         drop(pending);
-        let sent = std::mem::take(&mut *out.borrow_mut());
+        let mut sent = std::mem::take(&mut *out.borrow_mut());
+        let seen: std::collections::HashSet<usize> = sent.iter().map(|s| s.index).collect();
+        let ms = begin.elapsed().as_secs_f64() * 1e3;
+        sent.extend((0..ups.len()).filter(|i| !seen.contains(i)).map(|index| {
+            Sent { index, outcome: Err("scenario deadline".into()), ms, lag_ms: 0.0 }
+        }));
         Ok((sent, capped, peak))
     })
 }
@@ -724,7 +749,7 @@ fn write(o: &Opts) -> Res<()> {
     let rss = s.sample_rss(stop.clone());
     let reader = watch_304(s.addr, Duration::from_millis(10), 10, stop.clone());
     let begin = Instant::now();
-    let (sent, capped, peak) = open_loop(s.addr, &ups, rate)?;
+    let (sent, capped, peak) = open_loop(s.addr, &ups, rate, Limits::default())?;
     let took = begin.elapsed().as_secs_f64();
     stop.store(true, Relaxed);
     let reads = reader.join().map_err(|_| "reader")??;
@@ -866,10 +891,11 @@ fn crash(o: &Opts) -> Res<()> {
             }
             if round % 2 == 1 {
                 let end = Instant::now() + Duration::from_secs(60);
-                while s.begun("backup") == 0 && Instant::now() < end {
+                // 备份先补算待聚合的日子再导出，因此等临时文件出现，而不是任务开始
+                while !dir.0.join("backups/clean.staging").exists() && Instant::now() < end {
                     thread::sleep(Duration::from_millis(1));
                 }
-                thread::sleep(Duration::from_millis(40 + round * 60));
+                thread::sleep(Duration::from_millis(round * 60));
             } else {
                 thread::sleep(Duration::from_millis(1_300 + round * 137));
             }
@@ -928,7 +954,7 @@ fn capacity(o: &Opts) -> Res<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let rss = s.sample_rss(stop.clone());
     let reader = watch_304(s.addr, Duration::from_millis(10), 10, stop.clone());
-    let (sent, capped, peak) = open_loop(s.addr, &ups, rate)?;
+    let (sent, capped, peak) = open_loop(s.addr, &ups, rate, Limits::default())?;
     s.wait_job("backup", 1)?;
     stop.store(true, Relaxed);
     let reads = reader.join().map_err(|_| "reader")??;
@@ -1088,5 +1114,39 @@ fn main() -> Res<()> {
         "capacity" => capacity(&o),
         "abuse" => abuse(&o),
         _ => Err(USAGE.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 服务端只收不答时，发压器并发必然触顶。它必须按时结束，并把每一批都记为失败，而不是永远等名额。
+    #[test]
+    fn open_loop_never_hangs_at_the_concurrency_cap() {
+        let run = |limits: Limits| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                thread::spawn(move || listener.incoming().collect::<Vec<_>>()); // 接下连接但从不答复
+                let ups = uploads(60, 1, 0, 0, 1);
+                let r = open_loop(addr, &ups, 200, limits).map_err(|e| e.to_string());
+                let _ = tx.send(r);
+            });
+            rx.recv_timeout(Duration::from_secs(20)).expect("发压器挂死").unwrap()
+        };
+        // 名额在请求超时后释放，后面的批次还能发出
+        let (sent, capped, peak) =
+            run(Limits { concurrent: 4, request: Duration::from_millis(100), drain: Duration::from_secs(10) });
+        let seen = tally(&sent);
+        assert_eq!((sent.len(), peak), (60, 4), "{seen:?}");
+        assert_eq!(seen["client cap"], capped);
+        assert!(capped > 0 && seen["timeout"] > 4 && seen["timeout"] + capped == 60, "{seen:?}");
+        // 请求迟迟不超时：由场景截止时刻收尾
+        let (sent, capped, _) =
+            run(Limits { concurrent: 4, request: Duration::from_secs(600), drain: Duration::from_millis(200) });
+        let seen = tally(&sent);
+        assert_eq!((capped, seen["client cap"], seen["scenario deadline"]), (56, 56, 4), "{seen:?}");
     }
 }

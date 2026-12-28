@@ -26,7 +26,7 @@ target/release/source-score --db /path/score.db
 
 | 路径 | 说明 |
 |---|---|
-| `GET /v1/sources/scores?region=CN` | 快照；弱 ETag、304、br/gzip 预压缩 |
+| `GET /v1/sources/scores?region=CN` | 快照；弱 ETag、304、br/gzip 预压缩；三种表示都被 `q=0` 拒绝时为 406 |
 | `POST /v1/sources/probes` | 上传一天的统计；`probes: []` 为撤回。需要 `X-Kss-Pow` |
 | `GET /v1/meta` | PoW 难度、日期范围、限额 |
 | `GET /healthz` | 存活检查，不对外转发。`degraded` 时 `issues` 列出待处理问题；关闭中为 503 |
@@ -41,7 +41,9 @@ target/release/source-score --db /path/score.db
 - IP 只以每日随机盐哈希的形式留在内存，不写库、不写日志。UTC 换日时由定时器主动换盐清表。
 - 原始伪名行最多保留 7 个完整日，在 UTC 00:20 清理，因此跨日后的前 20 分钟内仍可能有第 8 天的行。
 - 删除时清零页内容，并截断 WAL。逻辑删除与物理截断分别记在 `job_state` 的 `purge_logical` 和 `purge_physical`；
-  截断被占用时按 5 秒至 5 分钟退避重试，期间日志有 `ALERT purge`，`/healthz` 为 `degraded`。
+  任一步失败都按 5 秒至 5 分钟退避重试，期间日志有 `ALERT purge`，`/healthz` 为 `degraded`，
+  `issues` 为 `purge_logical_pending`（行没删掉）或 `purge_physical_pending`（WAL 没截断）。重启后状态仍在。
+- 撤回立即删除原始行，日聚合在下次重算时扣除。备份前会先补算；补算不了的日子整天不进备份，日志有 `ALERT backup`。
 - 备份按表白名单导出到全新的库，从不读取 `probe_raw` 与 `report_day`，备份目录里任何时刻都没有伪名。
 - 空库返回空 `sources`，没有任何种子数据。
 - **尚未验证：** 本机没有 Caddy。真实 Caddy 的错误日志、413/502 路径与宿主机 core dump 的隐私扫描，
@@ -55,6 +57,12 @@ target/release/source-score --db /path/score.db
   PoW 和限流只提高批量成本，不能证明真实设备。
 - 评分先验数组随来源数增长，默认不超过 1 MiB。
 - 并发：256 条连接、128 个在途上传、64 个在读正文、64 批排队；每网段每分钟 60 次上传尝试。
+
+## 聚合的一致性
+
+- 一天的聚合整天替换。超过 25,000 行的日子按地区分步计算，步间处理写入；期间该日有任何变更，已算的部分就作废重来。
+- 不超过 100,000 行的日子，第三次会一口气算完。更大的日子若一直有写入，则保留上次的完整聚合，等下次重算。
+  补报只收最近 3 天，该日不再收补报后写入会停下来，通常那时就能算完；在此之前，该日的新数据与撤回都不会体现在评分里。
 
 ## 备份与恢复
 

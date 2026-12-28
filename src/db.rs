@@ -28,6 +28,7 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] =
     [include_str!("../migrations/0001.sql"), include_str!("../migrations/0002.sql")];
 const ROLLUP: &str = include_str!("../sql/rollup.sql");
 const PURGE: &str = include_str!("../sql/purge.sql");
+const PURGE_COLD: &str = include_str!("../sql/purge_cold.sql");
 const BUSY: Duration = Duration::from_secs(5);
 /// 截断 WAL 时等待外部读者的上限。等不到就稍后重试，不长时间堵住写线程。
 const CHECKPOINT_BUSY: Duration = Duration::from_millis(500);
@@ -44,8 +45,8 @@ pub enum Cmd {
     Ingest { batch: Batch, reply: oneshot::Sender<Result<Accepted, IngestError>> },
     Recompute,
     Purge,
-    /// 只重试 WAL 截断
-    PurgePhysical,
+    /// 补做没完成的清理：逻辑删除失败则整个重来，否则只重试 WAL 截断
+    PurgeRetry,
     Backup,
     Shutdown,
 }
@@ -128,7 +129,15 @@ pub fn open(path: &Path) -> Result<Connection, BoxError> {
          PRAGMA temp_store = FILE;
          PRAGMA wal_autocheckpoint = 1000;
          PRAGMA journal_size_limit = 16777216;
-         PRAGMA secure_delete = ON;",
+         PRAGMA secure_delete = ON;
+         -- 单日聚合的中间结果，整天算完才并入正式表。只存在于本连接的临时库，崩溃即消失
+         CREATE TEMP TABLE daily_stage (
+           day INTEGER NOT NULL, region INTEGER NOT NULL, source_id INTEGER NOT NULL, op INTEGER NOT NULL,
+           reporters INTEGER NOT NULL, ok_w REAL NOT NULL, fail_w REAL NOT NULL, empty_w REAL NOT NULL,
+           challenge_w REAL NOT NULL, p50_ms INTEGER, devices INTEGER NOT NULL,
+           PRIMARY KEY (day, region, source_id, op)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TEMP TABLE cold_source (id INTEGER PRIMARY KEY) STRICT;",
     )?;
     Ok(conn)
 }
@@ -308,6 +317,13 @@ fn job_error(conn: &Connection, name: &str, e: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// 尽力记录失败；记不下来也不能盖过原来的错误。
+fn note_error(conn: &Connection, name: &str, e: &str) {
+    if job_error(conn, name, e).is_err() {
+        eprintln!("job {name}: cannot record failure");
+    }
+}
+
 fn interrupted(e: &BoxError) -> bool {
     e.downcast_ref::<rusqlite::Error>()
         .is_some_and(|e| e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted))
@@ -329,6 +345,10 @@ fn complete_from(conn: &Connection, today: i64) -> rusqlite::Result<i64> {
 /// 目标机更慢，因此要留足余量。
 const ROLLUP_STEP: i64 = 25_000;
 const SCORE_STEP: i64 = 200_000;
+/// 分步聚合时期间有写入就得作废重来。不超过这个行数的日子，最后一次改为中途不让出，保证能完成；
+/// 更大的日子不这样做，以免独占写线程过久、队列溢出，而是保留登记等下次任务。
+const ROLLUP_WHOLE: i64 = 100_000;
+const ROLLUP_TRIES: usize = 3;
 
 /// 重算所有登记过变更的日期，成功才清除登记。
 /// 绝不触碰 `raw_complete_from` 之前的日期，否则会用空的原始表覆盖掉有效聚合。
@@ -336,32 +356,78 @@ pub fn rollup(conn: &mut Connection, now: i64) -> Result<(), BoxError> {
     whole(|ctl| rollup_with(conn, now, ctl))
 }
 
-/// 数据多的日子按地区分成多个事务，中间让写入插队。中途失败时已完成的地区是新值、其余是旧值，
-/// 登记仍在，下次整天重来。
+/// 逐日聚合。返回 Ok 不代表全部算完：期间不断有写入的大日子会保留旧聚合与登记，等下次任务。
+/// 最后一天完成后不让出，因此调用方紧接着看到的就是刚发布的状态。
 fn rollup_with(conn: &mut Connection, now: i64, ctl: &mut Ctl) -> Result<(), BoxError> {
     let today = day_of(now);
     let from = complete_from(conn, today)?;
-    let days: Vec<(i64, i64, i64)> = conn
-        .prepare(
-            "SELECT day, changes, (SELECT coalesce(sum(row_count), 0) FROM report_day r WHERE r.day = d.day)
-             FROM dirty_day d WHERE day BETWEEN ? AND ? ORDER BY day",
-        )?
-        .query_map([from, today - 1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let days: Vec<i64> = conn
+        .prepare("SELECT day FROM dirty_day WHERE day BETWEEN ? AND ? ORDER BY day")?
+        .query_map([from, today - 1], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    for (day, changes, rows) in days {
-        let slices = if rows <= ROLLUP_STEP { vec![(1, 9)] } else { (1..=9).map(|g| (g, g)).collect() };
-        for (g1, g2) in slices {
-            let tx = immediate(conn)?;
-            run_script(&tx, ROLLUP, &[(":day", day), (":g1", g1), (":g2", g2)])?;
-            if g2 == 9 {
-                // 计数变了说明期间又有写入，留着标记下次再算
-                tx.execute("DELETE FROM dirty_day WHERE day = ? AND changes = ?", [day, changes])?;
-            }
-            tx.commit()?;
+    for (i, day) in days.into_iter().enumerate() {
+        if i > 0 {
             ctl.pause(conn)?;
+        }
+        if !rollup_day(conn, day, ctl)? {
+            eprintln!("rollup: a day kept changing, previous aggregate stays until the next run");
         }
     }
     Ok(())
+}
+
+/// 某日登记的变更计数，每次有效写入加一。
+fn day_changes(conn: &Connection, day: i64) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached("SELECT changes FROM dirty_day WHERE day = ?")?.query_row([day], |r| r.get(0)).optional()
+}
+
+/// 聚合一天并整天替换。数据多时按地区分步，步间让写入插队；同一设备可能借此换到已算过或
+/// 还没算的地区，所以只要计数变了，已算的部分就全部作废。返回 false 表示几次都没算完。
+fn rollup_day(conn: &mut Connection, day: i64, ctl: &mut Ctl) -> Result<bool, BoxError> {
+    'again: for attempt in 1..=ROLLUP_TRIES {
+        let Some(changes) = day_changes(conn, day)? else { return Ok(true) };
+        let rows: i64 =
+            conn.query_row("SELECT coalesce(sum(row_count), 0) FROM report_day WHERE day = ?", [day], |r| r.get(0))?;
+        conn.execute("DELETE FROM temp.daily_stage", [])?;
+        if rows <= ROLLUP_STEP || (rows <= ROLLUP_WHOLE && attempt == ROLLUP_TRIES) {
+            run_script(conn, ROLLUP, &[(":day", day), (":g1", 1), (":g2", 9)])?;
+        } else {
+            for g in 1..=9 {
+                if g > 1 {
+                    ctl.pause(conn)?;
+                    if day_changes(conn, day)? != Some(changes) {
+                        continue 'again;
+                    }
+                }
+                run_script(conn, ROLLUP, &[(":day", day), (":g1", g), (":g2", g)])?;
+            }
+        }
+        if publish_day(conn, day, changes)? {
+            conn.execute("DELETE FROM temp.daily_stage", [])?;
+            return Ok(true);
+        }
+    }
+    conn.execute("DELETE FROM temp.daily_stage", [])?;
+    Ok(false)
+}
+
+/// 用临时表替换某日的正式聚合并清除登记。计数与开算时不符则什么都不改，返回 false。
+fn publish_day(conn: &mut Connection, day: i64, changes: i64) -> rusqlite::Result<bool> {
+    let tx = immediate(conn)?;
+    if day_changes(&tx, day)? != Some(changes) {
+        return Ok(false);
+    }
+    tx.execute("DELETE FROM main.source_probe_daily WHERE day = ?", [day])?;
+    tx.execute(
+        "INSERT INTO main.source_probe_daily
+           (day, region, source_id, op, reporters, ok_w, fail_w, empty_w, challenge_w, p50_ms, devices)
+         SELECT day, region, source_id, op, reporters, ok_w, fail_w, empty_w, challenge_w, p50_ms, devices
+         FROM temp.daily_stage WHERE day = ? ORDER BY day, region, source_id, op",
+        [day],
+    )?;
+    tx.execute("DELETE FROM dirty_day WHERE day = ?", [day])?;
+    tx.commit()?;
+    Ok(true)
 }
 
 /// 读窗口内的日聚合并评分，按来源分片，片间让写入插队。`source_probe_daily` 只有写线程自己的
@@ -520,13 +586,44 @@ pub fn load_snapshots(conn: &Connection, now: i64) -> Result<(Snapshots, usize),
 
 // ---------- 清理 ----------
 
-/// 硬清理：先逻辑删除，再截断 WAL。两步的结果分开记录；
+/// 启动时恢复上次没做完的清理状态。除了记录下来的失败，也直接看有没有过期行：
+/// 磁盘写不进去时，失败本身可能没能记下。
+pub fn restore_purge_state(conn: &Connection, now: i64, signals: &Signals) -> rusqlite::Result<()> {
+    let failed = |name: &str| {
+        conn.prepare("SELECT 1 FROM job_state WHERE name = ? AND last_error IS NOT NULL")?.exists([name])
+    };
+    let expired: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM probe_raw WHERE day < ?1) OR EXISTS (SELECT 1 FROM report_day WHERE day < ?1)",
+        [day_of(now) - RAW_DAYS],
+        |r| r.get(0),
+    )?;
+    signals.purge_logical_pending.store(expired || failed(PURGE_LOGICAL)?, Relaxed);
+    signals.purge_physical_pending.store(failed(PURGE_PHYSICAL)?, Relaxed);
+    Ok(())
+}
+
+/// 硬清理：先逻辑删除，再截断 WAL。两步的结果与待办状态分开记录；
 /// 返回错误且 `purge_physical` 留有 `last_error` 时，表示行已删除但磁盘上可能还有残留。
 pub fn purge(conn: &mut Connection, now: i64) -> Result<(), BoxError> {
     whole(|ctl| purge_with(conn, now, ctl))
 }
 
 fn purge_with(conn: &mut Connection, now: i64, ctl: &mut Ctl) -> Result<(), BoxError> {
+    let signals = ctl.signals.clone();
+    if let Err(e) = rollup_then_purge(conn, now, ctl) {
+        // 先置位再记库：库可能正因为写不进去才失败
+        signals.purge_logical_pending.store(true, Relaxed);
+        note_error(conn, PURGE_LOGICAL, &e.to_string());
+        return Err(e);
+    }
+    signals.purge_physical_pending.store(true, Relaxed);
+    signals.purge_logical_pending.store(false, Relaxed);
+    purge_physical(conn, now)?;
+    signals.purge_physical_pending.store(false, Relaxed);
+    Ok(())
+}
+
+fn rollup_then_purge(conn: &mut Connection, now: i64, ctl: &mut Ctl) -> Result<(), BoxError> {
     // 原始行删掉前先把待重算的日子聚合掉。失败也照样清理，隐私承诺优先；
     // 但若只是因退出而中断，就留到下次启动再做，不白白丢数据。
     if let Err(e) = rollup_with(conn, now, ctl) {
@@ -534,22 +631,15 @@ fn purge_with(conn: &mut Connection, now: i64, ctl: &mut Ctl) -> Result<(), BoxE
             return Err(e);
         }
         eprintln!("job purge: rollup failed: {e}");
-        job_error(conn, "recompute", &e.to_string())?;
+        note_error(conn, "recompute", &e.to_string());
     }
-    if let Err(e) = purge_logical(conn, now) {
-        job_error(conn, PURGE_LOGICAL, &e.to_string())?;
-        return Err(e);
-    }
-    ctl.signals.purge_pending.store(true, Relaxed);
-    purge_physical(conn, now)?;
-    ctl.signals.purge_pending.store(false, Relaxed);
-    Ok(())
+    purge_logical(conn, now)
 }
 
 fn purge_logical(conn: &mut Connection, now: i64) -> Result<(), BoxError> {
     let today = day_of(now);
     let from = complete_from(conn, today)?.max(today - RAW_DAYS);
-    // 来源资格由重算标记；重算停摆时不能据此判断冷门
+    // 资格还会在 purge_cold.sql 里按最新聚合核对；但重算停摆时聚合本身也不可信，不判断冷门
     let fresh = job_value(conn, "recompute")?.is_some_and(|t| now - t < 2 * 86_400);
     let cold_before = if fresh { today - COLD_DAYS } else { 0 };
     // 外键子表没有 source_id 索引，逐行检查会对每个被删来源全表扫描；
@@ -557,7 +647,12 @@ fn purge_logical(conn: &mut Connection, now: i64) -> Result<(), BoxError> {
     conn.execute_batch("PRAGMA foreign_keys = OFF")?;
     let result = (|| {
         let tx = immediate(conn)?;
-        run_script(&tx, PURGE, &[(":today", today), (":cold_before", cold_before)])?;
+        let args = [(":today", today), (":cold_before", cold_before), (":window", today - WINDOW_DAYS)];
+        // 核对资格要多扫几遍表，没有候选就跳过
+        if tx.prepare("SELECT 1 FROM source WHERE qualified = 0 AND first_day < ?")?.exists([cold_before])? {
+            run_script(&tx, PURGE_COLD, &args)?;
+        }
+        run_script(&tx, PURGE, &args)?;
         job_ok(&tx, COMPLETE_FROM, from)?;
         job_ok(&tx, PURGE_LOGICAL, now)?;
         // 与删除同事务留下待办，此后任何时刻崩溃都看得出截断还没做
@@ -589,7 +684,8 @@ pub fn purge_physical(conn: &Connection, now: i64) -> Result<(), BoxError> {
 const STAGING: &str = "clean.staging";
 
 /// 去敏备份：新建空库，按白名单逐表导出 → 校验 → 改名。
-/// `probe_raw`、`report_day`、`dirty_day` 从不读取，备份目录里任何时刻都没有伪名。
+/// `probe_raw`、`report_day` 从不读取，备份目录里任何时刻都没有伪名。
+/// 恢复后历史即冻结，因此只导出没有待聚合变更的日子，已撤回的贡献不会被永久保留。
 pub fn backup(conn: &mut Connection, dir: &Path, now: i64) -> Result<PathBuf, BoxError> {
     whole(|ctl| backup_with(conn, dir, now, ctl))
 }
@@ -597,6 +693,8 @@ pub fn backup(conn: &mut Connection, dir: &Path, now: i64) -> Result<PathBuf, Bo
 pub fn backup_with(conn: &mut Connection, dir: &Path, now: i64, ctl: &mut Ctl) -> Result<PathBuf, BoxError> {
     std::fs::create_dir_all(dir)?;
     clean_staging(dir)?;
+    settle(conn, now, ctl)?;
+    // 从这里到导出固定读快照为止没有让出，其他写入插不进来
     let result = export(conn, &dir.join(STAGING), now, ctl).and_then(|()| {
         let target = dir.join(format!("score-{}.db", format_day(day_of(now))));
         std::fs::rename(dir.join(STAGING), &target)?;
@@ -620,6 +718,24 @@ pub fn backup_with(conn: &mut Connection, dir: &Path, now: i64, ctl: &mut Ctl) -
         std::fs::remove_file(p)?;
     }
     Ok(target)
+}
+
+/// 备份前先补算所有登记过变更的日期。处理后面的日子时前面的可能又变了，因此多看几轮。
+/// 仍算不完的日子由 `export` 剔除；聚合出错同样如此，不因此放弃其他日子的备份。
+fn settle(conn: &mut Connection, now: i64, ctl: &mut Ctl) -> Result<(), BoxError> {
+    for _ in 0..ROLLUP_TRIES {
+        if !conn.prepare("SELECT 1 FROM dirty_day")?.exists([])? {
+            break;
+        }
+        if let Err(e) = rollup_with(conn, now, ctl) {
+            if ctl.signals.stopping() || interrupted(&e) {
+                return Err(e);
+            }
+            eprintln!("job backup: rollup failed: {e}");
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn export(conn: &mut Connection, staging: &Path, now: i64, ctl: &mut Ctl) -> Result<(), BoxError> {
@@ -647,11 +763,24 @@ fn export(conn: &mut Connection, staging: &Path, now: i64, ctl: &mut Ctl) -> Res
     )?;
     // 备份里没有原始行：今天之前的聚合全部冻结。今天的数据明天才开始上传，不受影响
     job_ok(&out, COMPLETE_FROM, day_of(now))?;
+    // 与聚合在同一读快照里核对：有变更还没并入的日子整天剔除，宁缺也不冻结已撤回的贡献
+    let skipped: i64 = out.query_row(
+        "SELECT count(*) FROM live.dirty_day d WHERE EXISTS (SELECT 1 FROM live.source_probe_daily p WHERE p.day = d.day)",
+        [],
+        |r| r.get(0),
+    )?;
+    if skipped > 0 {
+        eprintln!("ALERT backup: {skipped} day(s) with unaggregated changes left out");
+    }
     let mut day = i64::MIN;
     loop {
         ctl.pause(conn)?;
         let next: Option<i64> =
-            out.query_row("SELECT min(day) FROM live.source_probe_daily WHERE day > ?", [day], |r| r.get(0))?;
+            out.query_row(
+                "SELECT min(day) FROM live.source_probe_daily WHERE day > ? AND day NOT IN (SELECT day FROM live.dirty_day)",
+                [day],
+                |r| r.get(0),
+            )?;
         let Some(next) = next else { break };
         day = next;
         out.prepare_cached(
@@ -798,11 +927,13 @@ impl Worker {
                     self.flush_stats(now);
                 }
                 Cmd::Purge => self.job("purge", &mut inbox, |w, ctl| purge_with(&mut w.conn, now, ctl)),
-                Cmd::PurgePhysical => {
-                    if self.signals.purge_pending.load(Relaxed) {
+                Cmd::PurgeRetry => {
+                    if self.signals.purge_logical_pending.load(Relaxed) {
+                        self.job("purge", &mut inbox, |w, ctl| purge_with(&mut w.conn, now, ctl));
+                    } else if self.signals.purge_physical_pending.load(Relaxed) {
                         self.job(PURGE_PHYSICAL, &mut inbox, |w, _| {
                             purge_physical(&w.conn, now)?;
-                            w.signals.purge_pending.store(false, Relaxed);
+                            w.signals.purge_physical_pending.store(false, Relaxed);
                             Ok(())
                         });
                     }
@@ -827,13 +958,7 @@ impl Worker {
         self.signals.staging_dirty.store(r.is_err(), Relaxed);
         if let Err(e) = r {
             eprintln!("ALERT backup: cannot remove staging files: {}", e.kind());
-            self.note_error("backup", &format!("staging cleanup: {}", e.kind()));
-        }
-    }
-
-    fn note_error(&self, name: &str, e: &str) {
-        if job_error(&self.conn, name, e).is_err() {
-            eprintln!("job {name}: cannot record failure");
+            note_error(&self.conn, "backup", &format!("staging cleanup: {}", e.kind()));
         }
     }
 
@@ -875,7 +1000,7 @@ impl Worker {
                 eprintln!("job {name}: failed: {e}");
                 // 清理的两个阶段各自记录结果
                 if !name.starts_with("purge") {
-                    self.note_error(name, &e.to_string());
+                    note_error(&self.conn, name, &e.to_string());
                 }
             }
         }
