@@ -1,11 +1,12 @@
 //! 快照：序列化、内容哈希、预压缩（设计稿 2.1）。
 use crate::model::{hex, MEDIA, REGIONS};
 use crate::pow::sha256;
-use crate::score::{Scores, ALGO, WINDOW_DAYS};
+use crate::score::{Scores, ALGO, MAX_PUBLISHED, WINDOW_DAYS};
 use crate::BoxError;
 use axum::body::Bytes;
 use axum::http::HeaderValue;
-use serde::Serialize;
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -14,6 +15,8 @@ pub const SCHEMA: u32 = 1;
 /// 设计稿写的是 9，但那一档的哈希表单次就占约 35 MiB（实测），会突破 50 MiB 预算。
 /// 6 只需约 4 MiB，正文大约多 6%。
 const BR_QUALITY: u32 = 6;
+/// 恢复快照时的最大解压长度。1,500 条满字段、最长来源名约 0.4 MB。
+const MAX_PLAIN: u64 = 1 << 20;
 
 pub struct Encoded {
     /// 不含 generated_at 的内容 SHA-256
@@ -152,7 +155,16 @@ fn exact(v: Vec<u8>) -> Bytes {
     Bytes::from(v.into_boxed_slice())
 }
 
-/// 从 `snapshot_meta` 的 gzip 正文恢复。
+#[derive(Deserialize)]
+struct Header {
+    schema: u32,
+    algo: u32,
+    region: String,
+    generated_at: i64,
+    sources: Vec<IgnoredAny>,
+}
+
+/// 从 `snapshot_meta` 的 gzip 正文恢复。长度、结构、地区、条数与内容哈希任一不符即报错，由调用方重算。
 pub fn restore(
     region: usize,
     hash: [u8; 32],
@@ -161,6 +173,22 @@ pub fn restore(
     gzip: &[u8],
 ) -> Result<Arc<Encoded>, BoxError> {
     let mut plain = Vec::new();
-    flate2::read::GzDecoder::new(gzip).read_to_end(&mut plain)?;
+    flate2::read::GzDecoder::new(gzip).take(MAX_PLAIN + 1).read_to_end(&mut plain)?;
+    if plain.len() as u64 > MAX_PLAIN {
+        return Err("stored snapshot too large".into());
+    }
+    let h: Header = serde_json::from_slice(&plain)?;
+    if (h.schema, h.algo, h.region.as_str(), h.generated_at) != (SCHEMA, ALGO, REGIONS[region], generated_at)
+        || h.sources.len() != source_count
+        || source_count > MAX_PUBLISHED
+    {
+        return Err("stored snapshot header mismatch".into());
+    }
+    // 哈希按不含 generated_at 的内容计算；字段顺序固定，抠掉这一段即得到原内容
+    let field = format!("\"generated_at\":{generated_at},");
+    let at = plain.windows(field.len()).position(|w| w == field.as_bytes()).ok_or("no generated_at")?;
+    if sha256(&[&plain[..at], &plain[at + field.len()..]].concat()) != hash {
+        return Err("stored snapshot hash mismatch".into());
+    }
     encode(region, hash, generated_at, source_count, plain)
 }

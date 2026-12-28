@@ -12,6 +12,9 @@ pub const NET_ROWS: u32 = 40_960;
 pub const NET_RIDS: u32 = 320;
 pub const GLOBAL_ROWS: u32 = 500_000;
 pub const READS_PER_MINUTE: u16 = 60;
+/// 每网段每分钟的上传尝试次数，在读正文之前就检查，无效请求同样计入。
+/// 正常客户端每 6 小时才传一次；取值高于 `IP_RIDS`，不会先于正式限额触发。
+pub const ATTEMPTS_PER_MINUTE: u16 = 60;
 
 #[derive(Default)]
 struct IpUse {
@@ -23,7 +26,8 @@ struct IpUse {
 #[derive(Default)]
 struct NetUse {
     rows: u32,
-    /// 下属各 IP 新出现的 rid 之和，同一 rid 换 IP 会重复计，偏严
+    /// 下属各 IP 新出现的 rid 之和。同一 rid 在网段内换 IP 会重复计：
+    /// 这是有意的保守近似，换来每网段固定大小的状态
     rids: u32,
 }
 
@@ -35,16 +39,30 @@ pub struct Limiter {
     global_rows: u32,
     minute: i64,
     reads: HashMap<u64, u16>,
+    attempts: HashMap<u64, u16>,
+    fill: Fill,
+    salt_degraded: bool,
+}
+
+/// 随机源，失败返回 false。
+pub type Fill = fn(&mut [u8]) -> bool;
+
+fn os_random(buf: &mut [u8]) -> bool {
+    getrandom::fill(buf).is_ok()
 }
 
 /// 被拒时给出建议的等待秒数。
 type Limited = Result<(), i64>;
 
 impl Limiter {
-    pub fn new(now: i64) -> Result<Self, getrandom::Error> {
+    /// 启动时必须拿到真随机盐，否则返回 None，拒绝启动。
+    pub fn new(now: i64) -> Option<Self> {
+        Self::with_random(now, os_random)
+    }
+
+    pub fn with_random(now: i64, fill: Fill) -> Option<Self> {
         let mut salt = [0; 32];
-        getrandom::fill(&mut salt)?;
-        Ok(Limiter {
+        fill(&mut salt).then(|| Limiter {
             day: day_of(now),
             salt,
             ips: HashMap::new(),
@@ -52,19 +70,38 @@ impl Limiter {
             global_rows: 0,
             minute: 0,
             reads: HashMap::new(),
+            attempts: HashMap::new(),
+            fill,
+            salt_degraded: false,
         })
     }
 
-    fn roll(&mut self, now: i64) {
-        if day_of(now) != self.day {
-            // 拿不到新盐时沿用旧盐继续清表，不让请求失败
-            let _ = getrandom::fill(&mut self.salt);
+    /// 当日的盐是否为降级派生。
+    pub fn salt_degraded(&self) -> bool {
+        self.salt_degraded
+    }
+
+    /// UTC 换日时换盐清表。由定时器主动调用，请求路径上也会检查；返回是否发生了换日。
+    pub fn roll(&mut self, now: i64) -> bool {
+        let rolled = day_of(now) != self.day;
+        if rolled {
+            // 先单向派生并覆盖旧盐：随机源失败时，旧哈希仍无法用新盐重现
+            self.salt = Sha256::new_with_prefix(b"kss-salt|").chain_update(self.salt).finalize().into();
+            let mut fresh = [0; 32];
+            self.salt_degraded = !(self.fill)(&mut fresh);
+            if self.salt_degraded {
+                eprintln!("limiter: random source failed, using derived salt for today");
+            } else {
+                self.salt = fresh;
+            }
             self.day = day_of(now);
             self.ips = HashMap::new();
             self.nets = HashMap::new();
             self.reads = HashMap::new();
+            self.attempts = HashMap::new();
             self.global_rows = 0;
         }
+        rolled
     }
 
     fn key(&self, data: &[u8]) -> u64 {
@@ -123,25 +160,43 @@ impl Limiter {
         Ok(())
     }
 
-    /// 读取限流：固定分钟窗口。表满时放行新网段，不影响读取。
-    pub fn read(&mut self, ip: IpAddr, now: i64) -> Limited {
+    fn minute_roll(&mut self, now: i64) {
         self.roll(now);
         let minute = now.div_euclid(60);
         if minute != self.minute {
             self.minute = minute;
-            self.reads.clear();
-            // 尖峰过后把大表还回去
-            self.reads.shrink_to(1024);
+            for table in [&mut self.reads, &mut self.attempts] {
+                table.clear();
+                // 尖峰过后把大表还回去
+                table.shrink_to(1024);
+            }
         }
-        let (key, _) = self.keys(ip);
-        if !self.reads.contains_key(&key) && self.reads.len() >= MAX_KEYS {
-            return Ok(());
-        }
-        let n = self.reads.entry(key).or_insert(0);
-        if *n >= READS_PER_MINUTE {
-            return Err((minute + 1) * 60 - now);
-        }
-        *n += 1;
-        Ok(())
     }
+
+    /// 读取限流：固定分钟窗口。表满时放行新网段，不影响读取。
+    pub fn read(&mut self, ip: IpAddr, now: i64) -> Limited {
+        self.minute_roll(now);
+        let (key, _) = self.keys(ip);
+        window(&mut self.reads, key, READS_PER_MINUTE, true, now)
+    }
+
+    /// 上传尝试限流：只做一次哈希与查表。表满时拒绝新网段，上传可以晚点再来。
+    pub fn attempt(&mut self, ip: IpAddr, now: i64) -> Limited {
+        self.minute_roll(now);
+        let (key, _) = self.keys(ip);
+        window(&mut self.attempts, key, ATTEMPTS_PER_MINUTE, false, now)
+    }
+}
+
+fn window(table: &mut HashMap<u64, u16>, key: u64, max: u16, pass_when_full: bool, now: i64) -> Limited {
+    let wait = 60 - now.rem_euclid(60);
+    if !table.contains_key(&key) && table.len() >= MAX_KEYS {
+        return if pass_when_full { Ok(()) } else { Err(wait) };
+    }
+    let n = table.entry(key).or_insert(0);
+    if *n >= max {
+        return Err(wait);
+    }
+    *n += 1;
+    Ok(())
 }

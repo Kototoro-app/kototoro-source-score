@@ -1,7 +1,9 @@
 //! 协议模型：枚举编码、来源白名单、日期、上传批次的校验与收敛（设计稿 1.1、2.2）。
-use serde::Serialize;
-use serde_json::Value;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt;
 
 pub const MAX_BODY: usize = 64 * 1024;
 pub const MAX_ROWS: usize = 256;
@@ -27,14 +29,14 @@ pub fn query_region(name: Option<&str>) -> usize {
 }
 
 /// 上传用地区：未知（含 GLOBAL）一律记为 OTHER。
-fn upload_region(v: Option<&Value>) -> u8 {
-    v.and_then(Value::as_str)
+fn upload_region(v: &Scalar) -> u8 {
+    v.str()
         .and_then(|n| REGIONS.iter().skip(1).position(|r| *r == n))
         .map_or(REGION_OTHER, |i| i as u8 + 1)
 }
 
-fn code(table: &[&str], v: Option<&Value>) -> Option<u8> {
-    let s = v?.as_str()?;
+fn code(table: &[&str], v: &Scalar) -> Option<u8> {
+    let s = v.str()?;
     table.iter().position(|t| *t == s).map(|i| i as u8 + 1)
 }
 
@@ -122,7 +124,8 @@ pub struct Row {
     pub source: String,
     pub medium: u8,
     pub op: u8,
-    pub adult: bool,
+    /// 缺省为 None，不改动已有标记；只有显式 true / false 才更新
+    pub adult: Option<bool>,
     pub ok: i64,
     pub fail: i64,
     pub empty: i64,
@@ -136,6 +139,16 @@ pub struct Dropped {
     pub source: u32,
     pub duplicate: u32,
     pub zero: u32,
+    /// 新来源超出每日预算或字典上限
+    #[serde(skip_serializing_if = "is_zero")]
+    pub budget: u32,
+    /// 该日聚合已冻结（库由去敏备份恢复），无法再并入
+    #[serde(skip_serializing_if = "is_zero")]
+    pub frozen: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
@@ -169,42 +182,247 @@ pub enum Reject {
     TooManyRows,
 }
 
-fn count(row: &Value, key: &str) -> Result<i64, Reject> {
-    let n = row.get(key).and_then(Value::as_u64).ok_or(Reject::BadProbe)?;
-    Ok(n.min(MAX_COUNT) as i64)
+// ---------- 流式反序列化 ----------
+// 不构造通用 JSON 树：多余字段与嵌套结构只校验语法、不留内存；行数超限后只计数。
+
+/// 只关心标量；数组、对象一律归为 Other。
+#[derive(Default)]
+enum Scalar<'a> {
+    #[default]
+    Missing,
+    Null,
+    Bool(bool),
+    Unsigned(u64),
+    Negative,
+    Str(Cow<'a, str>),
+    Other,
 }
 
-fn latency(row: &Value, key: &str) -> Result<Option<i64>, Reject> {
-    match row.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => {
-            let n = v.as_i64().or(v.as_u64().map(|_| i64::MAX)).ok_or(Reject::BadProbe)?;
-            Ok(Some(n.clamp(MIN_LATENCY_MS, MAX_LATENCY_MS)))
+impl Scalar<'_> {
+    fn str(&self) -> Option<&str> {
+        match self {
+            Scalar::Str(s) => Some(s),
+            _ => None,
         }
     }
 }
 
-fn parse_row(v: &Value) -> Result<Row, Reject> {
-    let source = v.get("source").and_then(Value::as_str).ok_or(Reject::BadProbe)?;
-    let medium = code(&MEDIA, v.get("medium")).ok_or(Reject::BadProbe)?;
-    let op = code(&OPS, v.get("op")).ok_or(Reject::BadProbe)?;
-    let adult = match v.get("adult") {
-        None | Some(Value::Null) => false,
-        Some(a) => a.as_bool().ok_or(Reject::BadProbe)?,
-    };
-    let ok = count(v, "ok")?;
-    let (p50, p90) = (latency(v, "p50_ms")?, latency(v, "p90_ms")?);
+struct ScalarVisitor;
+impl<'de> Visitor<'de> for ScalarVisitor {
+    type Value = Scalar<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Scalar::Null)
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Scalar::Bool(v))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Scalar::Unsigned(v))
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(Scalar::Negative) // serde_json 只对负数调用它
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(Scalar::Other)
+    }
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(Scalar::Str(Cow::Borrowed(v)))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Scalar::Str(Cow::Owned(v.to_owned())))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+        while a.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Scalar::Other)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+        while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(Scalar::Other)
+    }
+}
+impl<'de> Deserialize<'de> for Scalar<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(ScalarVisitor)
+    }
+}
+
+/// 字段名。用借用或临时字符串比较，不为未知字段分配。
+struct Key<'de>(Cow<'de, str>);
+impl<'de> Deserialize<'de> for Key<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Scalar::deserialize(d)? {
+            Scalar::Str(s) => Ok(Key(s)),
+            _ => Ok(Key(Cow::Borrowed(""))),
+        }
+    }
+}
+
+const FIELDS: [&str; 10] =
+    ["source", "medium", "op", "adult", "ok", "fail", "empty", "challenge", "p50_ms", "p90_ms"];
+
+/// 一行的原始字段，下标同 `FIELDS`；元素不是对象时为 None。
+#[derive(Default)]
+struct RawRow<'a>(Option<[Scalar<'a>; FIELDS.len()]>);
+
+struct RowVisitor;
+impl<'de> Visitor<'de> for RowVisitor {
+    type Value = RawRow<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a probe")
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(RawRow(None))
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(RawRow(None))
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(RawRow(None))
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(RawRow(None))
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(RawRow(None))
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(RawRow(None))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<Self::Value, A::Error> {
+        ScalarVisitor.visit_seq(a).map(|_| RawRow(None))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+        let mut out: [Scalar; FIELDS.len()] = Default::default();
+        while let Some(k) = a.next_key::<Key>()? {
+            match FIELDS.iter().position(|f| *f == k.0) {
+                Some(i) => out[i] = a.next_value()?,
+                None => {
+                    a.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(RawRow(Some(out)))
+    }
+}
+impl<'de> Deserialize<'de> for RawRow<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(RowVisitor)
+    }
+}
+
+/// `probes` 数组：最多留 `MAX_ROWS` 行，其余只计数。类型不对或缺失时 `rows` 为 None。
+#[derive(Default)]
+struct RawRows<'a> {
+    rows: Option<Vec<RawRow<'a>>>,
+    total: usize,
+}
+
+struct RowsVisitor;
+impl<'de> Visitor<'de> for RowsVisitor {
+    type Value = RawRows<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an array of probes")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+        let mut rows = Vec::new();
+        while rows.len() < MAX_ROWS {
+            match a.next_element()? {
+                Some(r) => rows.push(r),
+                None => return Ok(RawRows { total: rows.len(), rows: Some(rows) }),
+            }
+        }
+        let mut total = rows.len();
+        while a.next_element::<IgnoredAny>()?.is_some() {
+            total += 1;
+        }
+        Ok(RawRows { rows: Some(rows), total })
+    }
+}
+impl<'de> Deserialize<'de> for RawRows<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_seq(RowsVisitor) // 其他类型直接报错，即 bad_json
+    }
+}
+
+#[derive(Default)]
+struct RawBatch<'a> {
+    v: Scalar<'a>,
+    rid: Scalar<'a>,
+    day: Scalar<'a>,
+    region: Scalar<'a>,
+    probes: RawRows<'a>,
+}
+
+struct BatchVisitor;
+impl<'de> Visitor<'de> for BatchVisitor {
+    type Value = RawBatch<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a batch object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+        let mut b = RawBatch::default();
+        while let Some(k) = a.next_key::<Key>()? {
+            match &*k.0 {
+                "v" => b.v = a.next_value()?,
+                "rid" => b.rid = a.next_value()?,
+                "day" => b.day = a.next_value()?,
+                "region" => b.region = a.next_value()?,
+                "probes" => b.probes = a.next_value()?,
+                _ => {
+                    a.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(b)
+    }
+}
+impl<'de> Deserialize<'de> for RawBatch<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_map(BatchVisitor)
+    }
+}
+
+// ---------- 校验 ----------
+
+fn count(v: &Scalar) -> Result<i64, Reject> {
+    match v {
+        Scalar::Unsigned(n) => Ok((*n).min(MAX_COUNT) as i64),
+        _ => Err(Reject::BadProbe),
+    }
+}
+
+fn latency(v: &Scalar) -> Result<Option<i64>, Reject> {
+    match v {
+        Scalar::Missing | Scalar::Null => Ok(None),
+        Scalar::Unsigned(n) => Ok(Some((*n).clamp(MIN_LATENCY_MS as u64, MAX_LATENCY_MS as u64) as i64)),
+        Scalar::Negative => Ok(Some(MIN_LATENCY_MS)),
+        _ => Err(Reject::BadProbe),
+    }
+}
+
+fn parse_row(raw: &RawRow) -> Result<Row, Reject> {
+    let [source, medium, op, adult, ok, fail, empty, challenge, p50, p90] =
+        raw.0.as_ref().ok_or(Reject::BadProbe)?;
+    let ok = count(ok)?;
+    let (p50, p90) = (latency(p50)?, latency(p90)?);
     // 没有成功请求或没有 p50 时，延迟无意义
     let p50 = p50.filter(|_| ok > 0);
     Ok(Row {
-        source: source.to_owned(),
-        medium,
-        op,
-        adult,
+        source: source.str().ok_or(Reject::BadProbe)?.to_owned(),
+        medium: code(&MEDIA, medium).ok_or(Reject::BadProbe)?,
+        op: code(&OPS, op).ok_or(Reject::BadProbe)?,
+        adult: match adult {
+            Scalar::Missing | Scalar::Null => None,
+            Scalar::Bool(a) => Some(*a),
+            _ => return Err(Reject::BadProbe),
+        },
         ok,
-        fail: count(v, "fail")?,
-        empty: count(v, "empty")?.min(ok),
-        challenge: count(v, "challenge")?,
+        fail: count(fail)?,
+        empty: count(empty)?.min(ok),
+        challenge: count(challenge)?,
         p50,
         p90: p50.and_then(|a| p90.map(|b| b.max(a))),
     })
@@ -212,28 +430,23 @@ fn parse_row(v: &Value) -> Result<Row, Reject> {
 
 /// 校验整批。纯函数，`today` 为服务器 UTC 纪元日。
 pub fn parse_batch(body: &[u8], body_hash: [u8; 32], today: i64) -> Result<Batch, Reject> {
-    let root: Value = serde_json::from_slice(body).map_err(|_| Reject::BadJson)?;
-    if !root.is_object() {
-        return Err(Reject::BadJson);
-    }
-    if root.get("v").and_then(Value::as_u64) != Some(1) {
+    let root: RawBatch = serde_json::from_slice(body).map_err(|_| Reject::BadJson)?;
+    if !matches!(root.v, Scalar::Unsigned(1)) {
         return Err(Reject::UnsupportedVersion);
     }
-    let rid = root.get("rid").and_then(Value::as_str).and_then(parse_rid).ok_or(Reject::BadRid)?;
+    let rid = root.rid.str().and_then(parse_rid).ok_or(Reject::BadRid)?;
     // 缺少 probes 不能当成撤回，必须是显式的空数组
-    let probes = root.get("probes").and_then(Value::as_array).ok_or(Reject::BadJson)?;
+    let probes = root.probes.rows.ok_or(Reject::BadJson)?;
     let withdraw = probes.is_empty();
-    let day =
-        root.get("day").and_then(Value::as_str).and_then(parse_day).ok_or(Reject::DayOutOfRange)?;
+    let day = root.day.str().and_then(parse_day).ok_or(Reject::DayOutOfRange)?;
     let back = if withdraw { WITHDRAW_DAYS } else { UPLOAD_DAYS };
     if !(today - back..=today - 1).contains(&day) {
         return Err(Reject::DayOutOfRange);
     }
-    if probes.len() > MAX_ROWS {
+    if root.probes.total > MAX_ROWS {
         return Err(Reject::TooManyRows);
     }
-    let sources: HashSet<&str> =
-        probes.iter().filter_map(|p| p.get("source").and_then(Value::as_str)).collect();
+    let sources: HashSet<&str> = probes.iter().filter_map(|p| p.0.as_ref()?[0].str()).collect();
     if sources.len() > MAX_SOURCES {
         return Err(Reject::TooManyRows);
     }
@@ -241,11 +454,12 @@ pub fn parse_batch(body: &[u8], body_hash: [u8; 32], today: i64) -> Result<Batch
     let mut rows = Vec::with_capacity(probes.len());
     let mut seen = HashSet::with_capacity(probes.len());
     let mut dropped = Dropped::default();
-    for p in probes {
+    for p in &probes {
         let row = parse_row(p)?;
+        let name = p.0.as_ref().and_then(|f| f[0].str());
         if !source_allowed(&row.source) {
             dropped.source += 1;
-        } else if !seen.insert((p["source"].as_str(), row.medium, row.op)) {
+        } else if !seen.insert((name, row.medium, row.op)) {
             dropped.duplicate += 1;
         } else if row.ok + row.fail + row.challenge == 0 {
             dropped.zero += 1;
@@ -256,7 +470,7 @@ pub fn parse_batch(body: &[u8], body_hash: [u8; 32], today: i64) -> Result<Batch
     Ok(Batch {
         day,
         rid,
-        region: upload_region(root.get("region")),
+        region: upload_region(&root.region),
         withdraw,
         submitted: probes.len() as u32,
         rows,

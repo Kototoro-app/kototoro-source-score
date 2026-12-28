@@ -6,6 +6,10 @@ pub const WINDOW_DAYS: i64 = 30;
 pub const K: f64 = 20.0;
 pub const DEFAULT_PRIOR: f64 = 0.70;
 pub const MAX_PUBLISHED: usize = 1_500;
+/// 单媒介先验样本数上限。来源字典上限不得超过它（见 `db::Budget`），正常情况下不会触及；
+/// 超出时忽略后来者。两组数组合计最多 3 × 2 × 131,072 × 8 字节 = 6 MiB，
+/// 默认 10,000 个来源时三种媒介合计不超过 1 MiB。
+pub const MAX_PRIOR_SAMPLES: usize = 100_000;
 const HALF_LIFE_DAYS: f64 = 7.0;
 const Z: f64 = 1.96;
 const OP_WEIGHT: [f64; 4] = [0.25, 0.30, 0.10, 0.35];
@@ -22,6 +26,8 @@ pub struct DailyRow {
     pub region: u8,
     pub op: u8,
     pub reporters: i64,
+    /// 仅 `op = 0`：当日健康设备去重人数
+    pub devices: i64,
     pub ok: f64,
     pub fail: f64,
     pub empty: f64,
@@ -131,16 +137,12 @@ pub fn popularity(w: f64, max_w: f64) -> f64 {
 }
 
 /// 公开门槛：单日至少 2 个不同 rid，且累计至少 3 个设备日。
-/// 日聚合不含 rid，以「各 op 人数的最大值」作为不同 rid 数的下界，只会偏严。
-/// 要求 `rows` 按 (day, region) 排序。
+/// 人数取自 `op = 0` 行的 `devices`，已剔除故障设备。要求 `rows` 按 day 排序。
 pub fn passes_gate(rows: &[DailyRow]) -> bool {
     let (mut best_day, mut total) = (0, 0);
     for day in rows.chunk_by(|a, b| a.day == b.day) {
         // 同一 rid 当天只属于一个地区，跨区可以相加
-        let n: i64 = day
-            .chunk_by(|a, b| a.region == b.region)
-            .map(|g| g.iter().map(|r| r.reporters).max().unwrap_or(0))
-            .sum();
+        let n: i64 = day.iter().filter(|r| r.op == 0).map(|r| r.devices).sum();
         best_day = best_day.max(n);
         total += n;
     }
@@ -224,7 +226,7 @@ impl Builder {
         for (g, s) in by_region.iter().enumerate() {
             self.max_w[g][m] = self.max_w[g][m].max(s.w);
         }
-        if global.n >= PRIOR_MIN_N {
+        if global.n >= PRIOR_MIN_N && self.prior_raw[m].len() < MAX_PRIOR_SAMPLES {
             self.prior_raw[m].push(global.raw);
             self.prior_p50[m].extend(global.p50.map(f64::from));
         }
@@ -237,9 +239,17 @@ impl Builder {
     /// 只留全球样本量最大的 1,500 条；各区条目集合相同，因此可以全局截断。
     fn truncate(&mut self) {
         self.items.sort_unstable_by(|a, b| {
-            b.by_region[0].n.total_cmp(&a.by_region[0].n).then_with(|| a.meta.name.cmp(&b.meta.name))
+            b.by_region[0]
+                .n
+                .total_cmp(&a.by_region[0].n)
+                .then_with(|| (&a.meta.name, a.meta.medium).cmp(&(&b.meta.name, b.meta.medium)))
         });
         self.items.truncate(MAX_PUBLISHED);
+    }
+
+    /// 当前先验数组占用的字节数（含扩容余量）。
+    pub fn prior_bytes(&self) -> usize {
+        self.prior_raw.iter().chain(&self.prior_p50).map(|v| v.capacity() * size_of::<f64>()).sum()
     }
 
     pub fn finish(mut self) -> Scores {

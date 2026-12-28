@@ -13,7 +13,9 @@ const BIN: &str = env!("CARGO_BIN_EXE_source-score");
 struct Server {
     child: Child,
     addr: SocketAddr,
-    log: Option<JoinHandle<String>>,
+    log: Option<JoinHandle<()>>,
+    /// 实时日志，供测试等待某个阶段开始
+    live: std::sync::Arc<std::sync::Mutex<String>>,
 }
 struct Dir(PathBuf);
 impl Dir {
@@ -53,19 +55,27 @@ fn start(dir: &Path, extra: &[&str]) -> Server {
             break a.parse().unwrap();
         }
     };
+    let live = std::sync::Arc::new(std::sync::Mutex::new(head));
+    let sink = live.clone();
     let log = std::thread::spawn(move || {
-        err.read_to_string(&mut head).unwrap();
-        head
+        for line in err.lines() {
+            *sink.lock().unwrap() += &(line.unwrap() + "\n");
+        }
     });
-    Server { child, addr, log: Some(log) }
+    Server { child, addr, log: Some(log), live }
 }
 
 impl Server {
+    fn logged(&self, what: &str) -> bool {
+        self.live.lock().unwrap().contains(what)
+    }
     /// SIGTERM 后返回（退出码, 完整日志）。
     fn stop(mut self) -> (Option<i32>, String) {
         assert!(Command::new("kill").arg(self.child.id().to_string()).status().unwrap().success());
         let code = self.child.wait().unwrap().code();
-        (code, self.log.take().unwrap().join().unwrap())
+        self.log.take().unwrap().join().unwrap();
+        let log = self.live.lock().unwrap().clone();
+        (code, log)
     }
     fn get(&self, path: &str, headers: &[(&str, &str)]) -> Response {
         Client::connect(self.addr).unwrap().send("GET", path, headers, b"").unwrap()
@@ -285,7 +295,8 @@ fn no_ip_on_disk_or_log_and_clean_restart() {
 fn refuses_unsafe_config() {
     let d = Dir::new("config");
     let db = d.0.join("score.db");
-    for args in [&["--listen", "0.0.0.0:0"][..], &["--pow-bits", "23"], &["--recompute-interval-secs", "0"], &["--wat"]] {
+    for args in [&["--listen", "0.0.0.0:0"][..], &["--pow-bits", "23"], &["--recompute-interval-secs", "0"],
+                 &["--max-sources", "0"], &["--max-sources", "100001"], &["--max-new-sources-per-day", "-1"], &["--wat"]] {
         let out = Command::new(BIN).arg("--db").arg(&db).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{args:?}");
     }
@@ -296,19 +307,13 @@ fn refuses_unsafe_config() {
 #[test]
 fn full_queue_returns_503_without_charging() {
     use source_score::{db::Cmd, http, limit::Limiter};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     let d = Dir::new("queue");
     let conn = source_score::db::open(&d.0.join("score.db")).unwrap();
-    let live = source_score::db::load_snapshots(&conn, source_score::now()).unwrap();
+    let live = source_score::db::load_snapshots(&conn, source_score::now()).unwrap().0;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Cmd>(1);
-    let app = Arc::new(http::App {
-        tx: tx.clone(),
-        live: Arc::new(arc_swap::ArcSwap::from_pointee(live)),
-        limiter: Mutex::new(Limiter::new(source_score::now()).unwrap()),
-        stats: Default::default(),
-        bodies: tokio::sync::Semaphore::new(http::MAX_BODIES),
-        pow_bits: 4,
-    });
+    let live = Arc::new(arc_swap::ArcSwap::from_pointee(live));
+    let app = Arc::new(http::App::new(tx.clone(), live, Limiter::new(source_score::now()).unwrap(), 4));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -321,7 +326,8 @@ fn full_queue_returns_503_without_charging() {
         Client::connect(addr).unwrap().send("POST", "/v1/sources/probes", &h, raw.as_bytes()).unwrap()
     };
     tx.try_send(Cmd::Recompute).ok().unwrap(); // 占满
-    for who in 0..100 {
+    // 多于单 IP 的 32 个 rid，少于每分钟尝试次数
+    for who in 0..50 {
         let r = post(who);
         assert_eq!(code(&r), (503, "busy".into()));
         assert_eq!(r.header("retry-after"), Some("300"));
@@ -332,4 +338,273 @@ fn full_queue_returns_503_without_charging() {
     let Some(Cmd::Ingest { batch, reply }) = rx.blocking_recv() else { panic!() };
     let _ = reply.send(Ok(source_score::model::Accepted { accepted: batch.rows.len() as u32, dropped: batch.dropped }));
     assert_eq!(t.join().unwrap(), 202);
+}
+
+// ---------- 审查整改回归 ----------
+
+fn wait_until(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while !ok() {
+        assert!(std::time::Instant::now() < end, "超时：{what}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// P0-2：真实进程里 WAL 被外部读者占住时健康检查降级，释放后自动补偿截断。
+#[test]
+fn busy_wal_degrades_health_then_recovers() {
+    let d = Dir::new("walretry");
+    let path = d.0.join("score.db");
+    let today = day_of(source_score::now());
+    let marker = *b"EXPIRED-RID-0001";
+    // 直接写一条 8 天前的伪名行，留在 WAL 里
+    let mut seed = source_score::db::open(&path).unwrap();
+    let row = source_score::model::Row {
+        source: "A1".into(), medium: 1, op: 2, adult: None, ok: 5, fail: 0, empty: 0, challenge: 0, p50: None, p90: None };
+    let batch = source_score::model::Batch { day: today - 8, rid: marker, region: 1, withdraw: false, submitted: 1,
+        rows: vec![row], dropped: Default::default(), body_hash: [1; 32] };
+    source_score::db::ingest(&mut seed, &batch, today - 7, Default::default()).unwrap();
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN; SELECT count(*) FROM probe_raw;").unwrap();
+    let n: i64 = reader.query_row("SELECT count(*) FROM probe_raw", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+
+    let s = start(&d.0, &["--recompute-delay-secs", "3600"]);
+    let health = || s.get("/healthz", &[]).text();
+    wait_until("截断失败", 10, || s.logged("job purge: failed: wal checkpoint incomplete: busy=1"));
+    assert!(health().contains("purge_physical_pending"));
+    let has = |f: &str| std::fs::read(d.0.join(f)).unwrap().windows(16).any(|w| w == marker);
+    assert!(has("score.db-wal"), "残留仍在 WAL 里");
+    reader.execute_batch("COMMIT").unwrap();
+    wait_until("补偿截断", 40, || health() == r#"{"status":"ok"}"#);
+    assert!(!has("score.db") && !has("score.db-wal"));
+    drop((reader, seed));
+    let (code, log) = s.stop();
+    assert_eq!(code, Some(0), "{log}");
+    assert!(log.contains("job purge: failed: wal checkpoint incomplete: busy=1"), "{log}");
+    assert!(log.contains("ALERT purge") && log.contains("job purge_physical: ok"), "{log}");
+}
+
+/// P0-3：旧版遗留的临时文件删不掉时必须告警，而不是静默忽略。
+#[test]
+fn undeletable_staging_raises_alert() {
+    let d = Dir::new("staging");
+    let dir = d.0.join("backups");
+    std::fs::create_dir_all(dir.join("raw.staging")).unwrap(); // 目录无法用 remove_file 删除
+    std::fs::write(dir.join("clean.staging-journal"), "x").unwrap();
+    let s = start(&d.0, &["--recompute-delay-secs", "3600"]);
+    wait_until("告警", 10, || s.get("/healthz", &[]).text().contains("backup_staging_left"));
+    let (code, log) = s.stop();
+    assert_eq!(code, Some(0));
+    assert!(log.contains("ALERT backup: cannot remove staging files"), "{log}");
+    std::fs::remove_dir(dir.join("raw.staging")).unwrap();
+    let s = start(&d.0, &["--recompute-delay-secs", "3600"]);
+    wait_until("清理", 10, || std::fs::read_dir(&dir).unwrap().next().is_none());
+    assert_eq!(s.get("/healthz", &[]).text(), r#"{"status":"ok"}"#);
+}
+
+/// 造一个重算要跑好几秒（调试构建）的库。
+fn seed_heavy(path: &Path) {
+    let today = day_of(source_score::now());
+    let c = source_score::db::open(path).unwrap();
+    c.execute_batch(&format!(
+        "BEGIN;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+           INSERT INTO source (id, name, medium, first_day) SELECT i, 'SRC_' || i, 1, {today} - 5 FROM n;
+         WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 5999)
+           INSERT INTO report_day SELECT {today} - 1 - i % 3, unhex(format('%032x', 1000000 + i)), 20, 1, x'00' FROM n;
+         WITH RECURSIVE k(j) AS (SELECT 0 UNION ALL SELECT j + 1 FROM k WHERE j < 19)
+           INSERT OR IGNORE INTO probe_raw
+           SELECT day, rid, 1 + (rowid_ * 7 + j * 13) % 1000, 1 + j % 4, 1 + rowid_ % 9, 9, 1, 0, 0, 900, NULL
+           FROM (SELECT day, rid, row_number() OVER () AS rowid_ FROM report_day), k;
+         INSERT INTO dirty_day (day) SELECT DISTINCT day FROM probe_raw;
+         INSERT INTO job_state (name, last_ok_at) VALUES ('backup', {today} * 86400);
+         COMMIT;"
+    ))
+    .unwrap();
+}
+
+/// P1-6：重算进行中、写入拥塞时收到 SIGTERM：及时退出、后台任务中止、所有 202 都已落盘。
+#[test]
+fn sigterm_during_recompute_under_load() {
+    use std::sync::{atomic::{AtomicU32, Ordering::Relaxed}, Arc, Mutex};
+    let d = Dir::new("sigterm");
+    let path = d.0.join("score.db");
+    seed_heavy(&path);
+    let s = start(&d.0, &["--recompute-delay-secs", "1", "--recompute-interval-secs", "1"]);
+    let addr = s.addr;
+    let next = Arc::new(AtomicU32::new(0));
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    let writers: Vec<_> = (0..32).map(|_| {
+        let (next, accepted) = (next.clone(), accepted.clone());
+        std::thread::spawn(move || {
+            let Ok(mut c) = Client::connect(addr) else { return };
+            loop {
+                let who = next.fetch_add(1, Relaxed);
+                let raw = body(1, who, 5).to_string();
+                let nonce = client::solve(&ago(1), &rid(who), raw.as_bytes(), 4).to_string();
+                let ip = format!("10.{}.{}.1", who / 250, who % 250);
+                match c.send("POST", "/v1/sources/probes", &[("X-Forwarded-For", &ip), ("X-Kss-Pow", &nonce)], raw.as_bytes()) {
+                    Ok(r) if r.status == 202 => accepted.lock().unwrap().push(rid(who)),
+                    Ok(r) => assert_eq!(code(&r), (503, "busy".into())),
+                    Err(_) => return, // 服务已关闭连接
+                }
+            }
+        })
+    }).collect();
+    wait_until("重算开始", 60, || s.logged("job recompute: start"));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let t = std::time::Instant::now();
+    let (code, log) = s.stop();
+    let took = t.elapsed();
+    writers.into_iter().for_each(|w| w.join().unwrap());
+    assert_eq!(code, Some(0), "{log}");
+    assert!(log.contains("shutdown: complete"), "{log}");
+    assert!(log.contains("job recompute: failed: interrupted"), "前提：SIGTERM 落在重算中间\n{log}");
+    assert!(took.as_secs() < 8, "{took:?}");
+    let c = source_score::db::open(&path).unwrap();
+    let accepted = accepted.lock().unwrap();
+    assert!(!accepted.is_empty(), "重算期间写入能穿插进行");
+    for r in accepted.iter() {
+        let n: i64 = c.query_row("SELECT count(*) FROM probe_raw WHERE rid = unhex(?)", [r], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "202 的批次必须在库");
+    }
+    // 被中止的日期仍待重算
+    assert!(c.query_row("SELECT count(*) FROM dirty_day", [], |r| r.get::<_, i64>(0)).unwrap() > 0);
+}
+
+/// 进程内服务：写线程由测试扮演，便于制造拥塞。
+fn in_process(name: &str, edit: impl FnOnce(&mut source_score::http::App))
+    -> (Dir, SocketAddr, std::sync::Arc<source_score::http::App>, tokio::sync::mpsc::Receiver<source_score::db::Cmd>) {
+    use source_score::http::{router, App, Limited, MAX_CONNECTIONS};
+    let d = Dir::new(name);
+    let conn = source_score::db::open(&d.0.join("score.db")).unwrap();
+    let live = source_score::db::load_snapshots(&conn, source_score::now()).unwrap().0;
+    let (tx, rx) = tokio::sync::mpsc::channel(source_score::db::QUEUE);
+    let limiter = source_score::limit::Limiter::new(source_score::now()).unwrap();
+    let mut app = App::new(tx, std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(live)), limiter, 0);
+    edit(&mut app);
+    let app = std::sync::Arc::new(app);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router(app.clone());
+    std::thread::spawn(move || rt.block_on(async { axum::serve(Limited::new(listener, MAX_CONNECTIONS), served).await }));
+    (d, addr, app, rx)
+}
+fn upload(addr: SocketAddr, who: u32) -> Response {
+    let ip = format!("10.9.{}.{}", who / 250, who % 250);
+    Client::connect(addr).unwrap()
+        .send("POST", "/v1/sources/probes", &[("X-Forwarded-For", &ip)], body(1, who, 5).to_string().as_bytes()).unwrap()
+}
+
+/// P1-6：写线程迟迟不答复时请求按时返回 503，且该批被标记为无人等待。
+#[test]
+fn reply_timeout_abandons_the_batch() {
+    let (_d, addr, app, mut rx) = in_process("replytimeout", |a| a.reply_timeout = std::time::Duration::from_millis(300));
+    let t = std::time::Instant::now();
+    let r = upload(addr, 1);
+    assert_eq!(code(&r), (503, "busy".into()));
+    assert!(r.header("retry-after").is_some() && t.elapsed().as_secs() < 5);
+    let Some(source_score::db::Cmd::Ingest { reply, .. }) = rx.blocking_recv() else { panic!() };
+    assert!(reply.is_closed(), "写线程据此跳过，不会在返回 503 之后又写入");
+    assert_eq!(app.stats.take().get("reply_timeout"), Some(&1));
+
+    // 进入关闭流程后立即拒绝写入，读取不受影响
+    app.signals.stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(code(&upload(addr, 2)), (503, "busy".into()));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(Client::connect(addr).unwrap().send("GET", "/v1/sources/scores", &[], b"").unwrap().status, 200);
+    assert_eq!(Client::connect(addr).unwrap().send("GET", "/healthz", &[], b"").unwrap().status, 503);
+}
+
+/// P1-3：在途上传与连接数都有上限；上传占满时读取照常。
+#[test]
+fn inflight_and_connections_are_capped() {
+    use source_score::http::{MAX_BODIES, MAX_CONNECTIONS, MAX_INFLIGHT};
+    use std::io::Write;
+    let (_d, addr, _app, _rx) = in_process("inflight", |_| {});
+    // 只发请求头、不发正文，占住读正文的名额
+    let slow = |who: usize| {
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        write!(c, "POST /v1/sources/probes HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 10.1.0.{who}\r\nContent-Length: 100\r\n\r\n").unwrap();
+        c
+    };
+    let held: Vec<_> = (0..MAX_BODIES).map(slow).collect();
+    wait_until("正文名额占满", 5, || code(&upload(addr, 1)) == (503, "busy".into()));
+    let get = || Client::connect(addr).unwrap().send("GET", "/v1/sources/scores", &[], b"").unwrap().status;
+    assert_eq!(get(), 200);
+    drop(held);
+    // 名额释放后，合法上传排进队列等写线程，直到队列（64）也满
+    let waiting: Vec<_> = (0..source_score::db::QUEUE as u32)
+        .map(|who| std::thread::spawn(move || upload(addr, 100 + who).status)).collect();
+    wait_until("队列占满", 5, || code(&upload(addr, 2)) == (503, "busy".into()));
+    let held: Vec<_> = (0..MAX_BODIES).map(slow).collect();
+    assert_eq!(MAX_INFLIGHT, MAX_BODIES + source_score::db::QUEUE);
+    assert_eq!(get(), 200, "上传全部占满时读取仍可用");
+    drop((held, _rx));
+    waiting.into_iter().for_each(|t| assert_eq!(t.join().unwrap(), 503));
+
+    // 连接数：占满后新连接在 backlog 里等，释放一条即可服务
+    let mut idle: Vec<_> = (0..MAX_CONNECTIONS).map(|_| std::net::TcpStream::connect(addr).unwrap()).collect();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let late = std::thread::spawn(move || get_status(addr));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!late.is_finished(), "超过上限的连接不会被处理");
+    idle.pop();
+    assert_eq!(late.join().unwrap(), 200);
+}
+fn get_status(addr: SocketAddr) -> u16 {
+    Client::connect(addr).unwrap().send("GET", "/v1/sources/scores", &[], b"").unwrap().status
+}
+
+/// P1-3：畸形请求洪峰下，304 仍然及时，内存不随攻击增长。严格阈值见 `bench abuse`，这里按调试构建放宽。
+#[test]
+fn garbage_flood_does_not_starve_readers() {
+    use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc};
+    let d = Dir::new("garbage");
+    let s = start(&d.0, &["--recompute-delay-secs", "3600"]);
+    let addr = s.addr;
+    let stop = Arc::new(AtomicBool::new(false));
+    let attackers: Vec<_> = (0..16u32).map(|k| {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let bodies = ["[".repeat(65_536), format!("{{\"probes\":[{}0]}}", "0,".repeat(32_000)),
+                          format!("{{\"x\":{}", "{\"a\":".repeat(13_000)), "\u{1}".repeat(65_536)];
+            let mut seen = std::collections::BTreeMap::<u16, u32>::new();
+            let ip = format!("203.0.113.{k}");
+            for i in 0.. {
+                if stop.load(Relaxed) { break }
+                let r = Client::connect(addr).and_then(|mut c| c.send("POST", "/v1/sources/probes", &[("X-Forwarded-For", &ip)], bodies[i % 4].as_bytes()));
+                // 未读完正文就拒绝时，连接可能先被重置
+                *seen.entry(r.map_or(0, |r| r.status)).or_default() += 1;
+            }
+            seen
+        })
+    }).collect();
+    let etag = s.get("/v1/sources/scores", &[]).header("etag").unwrap().to_owned();
+    let mut c = Client::connect(addr).unwrap();
+    let mut ms: Vec<f64> = (0..1_000).map(|i| {
+        let ip = format!("10.0.{}.{}", i / 250, i % 250);
+        let t = std::time::Instant::now();
+        let r = c.send("GET", "/v1/sources/scores", &[("X-Forwarded-For", &ip), ("If-None-Match", &etag)], b"").unwrap();
+        assert_eq!(r.status, 304);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        t.elapsed().as_secs_f64() * 1e3 - 1.0
+    }).collect();
+    stop.store(true, Relaxed);
+    let mut seen = std::collections::BTreeMap::<u16, u32>::new();
+    for a in attackers {
+        for (k, n) in a.join().unwrap() { *seen.entry(k).or_default() += n }
+    }
+    ms.sort_unstable_by(f64::total_cmp);
+    let status = std::fs::read_to_string(format!("/proc/{}/status", s.child.id())).unwrap();
+    let hwm: u64 = status.lines().find(|l| l.starts_with("VmHWM")).unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    println!("攻击响应 {seen:?}；304 p50={:.2} p99={:.2} ms；VmHWM={hwm} KiB", ms[500], ms[990]);
+    assert!(seen.keys().all(|k| matches!(k, 0 | 400 | 429 | 503)), "{seen:?}");
+    // 每个 IP 每分钟最多 60 次进入解析（测试可能跨一次分钟边界）
+    assert!(seen.get(&400).copied().unwrap_or(0) <= 16 * 60 * 2, "{seen:?}");
+    assert!(seen.get(&429).copied().unwrap_or(0) + seen.get(&0).copied().unwrap_or(0) > 0, "{seen:?}");
+    assert!(ms[990] < 100.0, "304 p99 = {:.2} ms", ms[990]);
+    assert!(hwm < 50 * 1024, "VmHWM = {hwm} KiB");
 }
