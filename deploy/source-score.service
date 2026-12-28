@@ -1,0 +1,24 @@
+[Unit]
+Description=Kototoro source quality scoring service
+After=network.target
+
+[Service]
+ExecStart=/opt/source-score/source-score --listen 127.0.0.1:8787 --db /var/lib/source-score/score.db
+DynamicUser=yes
+StateDirectory=source-score
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+# 服务自身的优雅退出上限为 10 秒
+TimeoutStopSec=15
+MemoryHigh=48M
+MemoryMax=96M
+CPUWeight=50
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

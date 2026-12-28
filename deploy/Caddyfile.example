@@ -1,0 +1,41 @@
+# 部署前先跑 `caddy validate`；此文件未在本机校验（没有 Caddy）。
+score.example.com {
+	# 不写 log 指令：Caddy 默认不输出访问日志。上线时另查错误日志是否带客户端地址。
+	# 不加 encode：服务已给出预压缩内容。
+	@api path /v1/sources/scores /v1/sources/probes /v1/meta
+	handle @api {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy 127.0.0.1:8787 {
+			# 覆盖而不是追加，客户端伪造的值不会透传。
+			# 前面若还有 CDN，要改用 trusted_proxies 与 {client_ip}。
+			header_up X-Forwarded-For {remote_host}
+			header_up -Cookie
+			transport http {
+				dial_timeout 2s
+				# 重算期间写入会排队（本机实测最长约 4.4 秒），设计稿的 5s 太紧
+				response_header_timeout 15s
+			}
+		}
+	}
+	# /healthz 不对外
+	handle {
+		respond 404
+	}
+}
+
+# 只能用路径前缀时，把下面的 handle_path 放进原有站点。
+# 该站点若开了访问日志，必须为此路径关闭，否则 IP 会落盘。
+#
+# example.com {
+# 	handle_path /source-score/* {
+# 		request_body {
+# 			max_size 64KB
+# 		}
+# 		reverse_proxy 127.0.0.1:8787 {
+# 			header_up X-Forwarded-For {remote_host}
+# 			header_up -Cookie
+# 		}
+# 	}
+# }
